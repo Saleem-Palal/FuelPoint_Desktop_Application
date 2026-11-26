@@ -203,6 +203,19 @@ void main() {
       expect(metrics.expectedCashInHandFrom(2989), 2000);
     });
 
+    test('pending sale counts liters but not cash, udhaar, or account', () {
+      final ShiftWindowMetrics metrics = metricsForSales(<HelperSaleRecord>[
+        sale(payment: PaymentMethod.pending, amountPkr: 4000),
+      ]);
+      expect(metrics.fuelCashSales, 0);
+      expect(metrics.udhaarSales, 0);
+      expect(metrics.accountSales, 0);
+      expect(metrics.totalLiters, 10);
+      expect(metrics.pendingTicketTotal, 4000);
+      expect(metrics.cashOnlySalesFromReadings(4000), 0);
+      expect(metrics.expectedCashInHandFrom(4000), 0);
+    });
+
     test('cash-only with cashAmount set uses Cash column not AMOUNT twice', () {
       final ShiftWindowMetrics metrics = metricsForSales(<HelperSaleRecord>[
         sale(payment: PaymentMethod.cash, amountPkr: 2989, cashAmount: 2989),
@@ -241,25 +254,28 @@ void main() {
       expect(metrics.expectedCashInHandFrom(3945), 1000);
     });
 
-    test('bank cash stays Cash Now Account and still reaches expected cash', () {
-      final ShiftWindowMetrics metrics = metricsForSales(<HelperSaleRecord>[
-        sale(
-          payment: PaymentMethod.bankAccount,
-          amountPkr: 2989,
-          cashAmount: 2000,
-          accountAmount: 989,
-        ),
-        sale(
-          payment: PaymentMethod.udhaar,
-          amountPkr: 3945,
-          cashAmount: 1000,
-          accountAmount: 1500,
-        ),
-      ]);
-      expect(metrics.cashNow, 2000);
-      expect(metrics.cashNowUdhaar, 1000);
-      expect(metrics.expectedCashInHandFrom(2989 + 3945), 3000);
-    });
+    test(
+      'bank cash stays Cash Now Account and still reaches expected cash',
+      () {
+        final ShiftWindowMetrics metrics = metricsForSales(<HelperSaleRecord>[
+          sale(
+            payment: PaymentMethod.bankAccount,
+            amountPkr: 2989,
+            cashAmount: 2000,
+            accountAmount: 989,
+          ),
+          sale(
+            payment: PaymentMethod.udhaar,
+            amountPkr: 3945,
+            cashAmount: 1000,
+            accountAmount: 1500,
+          ),
+        ]);
+        expect(metrics.cashNow, 2000);
+        expect(metrics.cashNowUdhaar, 1000);
+        expect(metrics.expectedCashInHandFrom(2989 + 3945), 3000);
+      },
+    );
 
     test('test fills stay listed, add liters, and skip cash and count', () {
       final ShiftWindowMetrics metrics = metricsForSales(<HelperSaleRecord>[

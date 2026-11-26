@@ -175,4 +175,10 @@ class ShiftLifecycleGuard {
     return 'End Shift Blocked: Unconfirmed account transfers are pending. '
         'Confirm or clear them on the Sale screen first.';
   }
+
+  /// Shift close stays blocked until every parked fill has a payment method.
+  static String pendingPaymentBlockedMessage() {
+    return 'End Shift Blocked: Some sales still have no payment method. '
+        'Set them on the Sale screen first.';
+  }
 }

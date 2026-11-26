@@ -30,6 +30,7 @@ class CustomerScreen extends ConsumerStatefulWidget {
 class _CustomerScreenState extends ConsumerState<CustomerScreen> {
   final TextEditingController _search = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
+  bool _ledgerPosting = false;
 
   @override
   void initState() {
@@ -94,6 +95,9 @@ class _CustomerScreenState extends ConsumerState<CustomerScreen> {
   }
 
   Future<void> _settle(CustomerAccount account) async {
+    if (_ledgerPosting) {
+      return;
+    }
     if (account.outstanding <= 0) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -102,40 +106,51 @@ class _CustomerScreenState extends ConsumerState<CustomerScreen> {
       );
       return;
     }
-    final SettleBillDraft? draft = await showSettleBillDialog(
-      context,
-      account: account,
-    );
-    if (draft == null || !mounted) {
-      return;
-    }
+    setState(() {
+      _ledgerPosting = true;
+    });
     try {
-      final CustomerSettlement settlement = await ref
-          .read(customerWorkspaceProvider.notifier)
-          .settleBill(
-            customer: account.profile,
-            amountPkr: draft.amountPkr,
-            paymentMode: draft.paymentMode,
-            cashAmountPkr: draft.cashAmountPkr,
-            accountAmountPkr: draft.accountAmountPkr,
-            notes: draft.notes,
-            proofImagePath: draft.proofImagePath,
-          );
-      if (!mounted) {
-        return;
-      }
-      await presentSettlementReceipt(
+      final SettleBillDraft? draft = await showSettleBillDialog(
         context,
-        settlement: settlement,
-        autoPrint: true,
+        account: account,
       );
-    } catch (error) {
-      if (!mounted) {
+      if (draft == null || !mounted) {
         return;
       }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Could not settle bill. $error')));
+      try {
+        final CustomerSettlement settlement = await ref
+            .read(customerWorkspaceProvider.notifier)
+            .settleBill(
+              customer: account.profile,
+              amountPkr: draft.amountPkr,
+              paymentMode: draft.paymentMode,
+              cashAmountPkr: draft.cashAmountPkr,
+              accountAmountPkr: draft.accountAmountPkr,
+              notes: draft.notes,
+              proofImagePath: draft.proofImagePath,
+            );
+        if (!mounted) {
+          return;
+        }
+        await presentSettlementReceipt(
+          context,
+          settlement: settlement,
+          autoPrint: true,
+        );
+      } catch (error) {
+        if (!mounted) {
+          return;
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not settle bill. $error')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _ledgerPosting = false;
+        });
+      }
     }
   }
 
@@ -174,38 +189,52 @@ class _CustomerScreenState extends ConsumerState<CustomerScreen> {
   }
 
   Future<void> _previousUdhaar(CustomerAccount account) async {
-    final PreviousUdhaarDraft? draft = await showPreviousUdhaarDialog(
-      context,
-      account: account,
-    );
-    if (draft == null || !mounted) {
+    if (_ledgerPosting) {
       return;
     }
+    setState(() {
+      _ledgerPosting = true;
+    });
     try {
-      await ref
-          .read(customerWorkspaceProvider.notifier)
-          .postPreviousUdhaar(
-            customer: account.profile,
-            amountPkr: draft.amountPkr,
-            notes: draft.notes,
-          );
-      if (!mounted) {
+      final PreviousUdhaarDraft? draft = await showPreviousUdhaarDialog(
+        context,
+        account: account,
+      );
+      if (draft == null || !mounted) {
         return;
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Previous udhaar ${formatPkrStatement(draft.amountPkr)} posted for ${account.profile.name}',
+      try {
+        await ref
+            .read(customerWorkspaceProvider.notifier)
+            .postPreviousUdhaar(
+              customer: account.profile,
+              amountPkr: draft.amountPkr,
+              notes: draft.notes,
+            );
+        if (!mounted) {
+          return;
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Previous udhaar ${formatPkrStatement(draft.amountPkr)} posted for ${account.profile.name}',
+            ),
           ),
-        ),
-      );
-    } catch (error) {
-      if (!mounted) {
-        return;
+        );
+      } catch (error) {
+        if (!mounted) {
+          return;
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not post previous udhaar. $error')),
+        );
       }
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not post previous udhaar. $error')),
-      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _ledgerPosting = false;
+        });
+      }
     }
   }
 
@@ -300,6 +329,7 @@ class _CustomerScreenState extends ConsumerState<CustomerScreen> {
                                   ? _EmptyWorkspace(onAdd: _addCustomer)
                                   : _CustomerWorkspace(
                                       account: selected,
+                                      actionsBusy: _ledgerPosting,
                                       onSettle: () {
                                         unawaited(_settle(selected));
                                       },
@@ -664,6 +694,7 @@ class _EmptyWorkspace extends StatelessWidget {
 class _CustomerWorkspace extends StatelessWidget {
   const _CustomerWorkspace({
     required this.account,
+    required this.actionsBusy,
     required this.onSettle,
     required this.onPreviousUdhaar,
     required this.onExportLedger,
@@ -671,6 +702,7 @@ class _CustomerWorkspace extends StatelessWidget {
   });
 
   final CustomerAccount account;
+  final bool actionsBusy;
   final VoidCallback onSettle;
   final VoidCallback onPreviousUdhaar;
   final VoidCallback onExportLedger;
@@ -751,7 +783,7 @@ class _CustomerWorkspace extends StatelessWidget {
                       icon: Icons.history,
                       compact: true,
                       variant: DsPillVariant.outline,
-                      onPressed: onPreviousUdhaar,
+                      onPressed: actionsBusy ? null : onPreviousUdhaar,
                     ),
                     DsPillButton(
                       label: 'Generate PDF',
@@ -764,7 +796,9 @@ class _CustomerWorkspace extends StatelessWidget {
                       label: 'Settle Bill',
                       icon: Icons.payments_outlined,
                       compact: true,
-                      onPressed: account.hasDebt ? onSettle : null,
+                      onPressed: account.hasDebt && !actionsBusy
+                          ? onSettle
+                          : null,
                     ),
                   ],
                 ),

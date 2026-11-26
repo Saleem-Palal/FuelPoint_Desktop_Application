@@ -16,9 +16,12 @@ class ReceiptProofStorage {
   final DatabaseHelper _db;
 
   static const String folderName = 'receipt_proofs';
-  static const String _contrastKey = 'proof_tune_contrast_v2';
-  static const String _gammaKey = 'proof_tune_gamma_v2';
-  static const String _thresholdKey = 'proof_tune_threshold_v2';
+  static const String _contrastKey = 'proof_tune_contrast_v3';
+  static const String _brightnessKey = 'proof_tune_brightness_v3';
+  static const String _thresholdKey = 'proof_tune_threshold_v3';
+  static const String _noiseKey = 'proof_tune_noise_v3';
+  static const String _ditherKey = 'proof_tune_dither_v3';
+  static const String _tintKey = 'proof_tune_tint_v3';
 
   static String fileName({required int tokenNo, required DateTime at}) {
     final String stamp =
@@ -33,10 +36,18 @@ class ReceiptProofStorage {
 
   Future<ProofTune> loadTune() async {
     final SharedPreferences prefs = await SharedPreferences.getInstance();
+    final int dither = prefs.getInt(_ditherKey) ?? 0;
+    final int tint = prefs.getInt(_tintKey) ?? 0;
     return ProofTune(
       contrast: prefs.getDouble(_contrastKey) ?? ProofTune.defaultContrast,
-      gamma: prefs.getDouble(_gammaKey) ?? ProofTune.defaultGamma,
+      brightness:
+          prefs.getDouble(_brightnessKey) ?? ProofTune.defaultBrightness,
       threshold: prefs.getDouble(_thresholdKey) ?? ProofTune.defaultThreshold,
+      paperNoise: prefs.getDouble(_noiseKey) ?? ProofTune.defaultPaperNoise,
+      ditherMode: ThermalDitherMode
+          .values[dither.clamp(0, ThermalDitherMode.values.length - 1)],
+      paperTint: ThermalPaperTint
+          .values[tint.clamp(0, ThermalPaperTint.values.length - 1)],
     ).clamp();
   }
 
@@ -44,8 +55,11 @@ class ReceiptProofStorage {
     final ProofTune clamped = tune.clamp();
     final SharedPreferences prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_contrastKey, clamped.contrast);
-    await prefs.setDouble(_gammaKey, clamped.gamma);
+    await prefs.setDouble(_brightnessKey, clamped.brightness);
     await prefs.setDouble(_thresholdKey, clamped.threshold);
+    await prefs.setDouble(_noiseKey, clamped.paperNoise);
+    await prefs.setInt(_ditherKey, clamped.ditherMode.index);
+    await prefs.setInt(_tintKey, clamped.paperTint.index);
   }
 
   /// Writes [bytes] unchanged. Caller must pass a portrait, cropped JPEG.

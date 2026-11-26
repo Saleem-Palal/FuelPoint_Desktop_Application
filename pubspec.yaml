@@ -1,7 +1,7 @@
 name: fuel_dispenser
 description: "FuelPoint station control by RetroSoft."
 publish_to: 'none'
-version: 1.0.0+29
+version: 1.0.0+37
 
 environment:
   sdk: ^3.11.3
@@ -47,7 +47,7 @@ msix_config:
   display_name: "FuelPoint Station OS"
   publisher_display_name: "RetroSoft"
   identity_name: "com.fuelpoint.stationos"
-  msix_version: "1.0.0.29"
+  msix_version: "1.0.0.37"
   logo_path: "assets/icons/app_logo.png"
   trim_logo: false
   capabilities: "internetClient, privateNetworkClientServer, microphone, webcam"

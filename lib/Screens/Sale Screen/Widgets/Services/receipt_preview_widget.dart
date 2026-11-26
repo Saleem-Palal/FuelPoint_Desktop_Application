@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -9,6 +10,7 @@ import '../../../../core/theme/dispensr_theme.dart';
 import '../../../../core/widgets/segment_lcd.dart';
 import '../../../../features/station/data/receipt_proof_raster.dart';
 import '../../../../features/station/data/receipt_widget_capture.dart';
+import '../../../../features/station/data/windows_escpos_spooler.dart';
 import '../../../../features/station/domain/dispenser_models.dart';
 import '../../../../features/station/domain/fuel_precision.dart';
 import '../../../../features/station/domain/money_format.dart';
@@ -151,10 +153,14 @@ class _UnitReceiptOverlayState extends State<UnitReceiptOverlay> {
           Expanded(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-              child: ThermalPrintLook(
-                txn: widget.txn,
-                printKind: widget.printKind,
-                stationCopy: widget.txn.proofImagePath.trim().isNotEmpty,
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: ThermalPrintLook(
+                  txn: widget.txn,
+                  printKind: widget.printKind,
+                  baqayaPkr: widget.baqayaPkr,
+                  stationCopy: false,
+                ),
               ),
             ),
           ),
@@ -180,28 +186,60 @@ class _UnitReceiptOverlayState extends State<UnitReceiptOverlay> {
   }
 }
 
-/// Station-copy preview: crisp grayscale receipt PNG stacked over the
-/// Bayer-dithered proof photo — the same dual-segment layout the spooler prints.
-class ThermalPrintLook extends StatefulWidget {
+/// Sale-ticket wrapper around the 80mm 1-bit paper preview.
+class ThermalPrintLook extends StatelessWidget {
   const ThermalPrintLook({
     super.key,
     required this.txn,
-    this.proofJpeg,
     this.printKind = ReceiptPrintKind.live,
     this.stationCopy = true,
+    this.baqayaPkr = 0,
   });
 
   final SaleTransaction txn;
-  final Uint8List? proofJpeg;
   final ReceiptPrintKind printKind;
   final bool stationCopy;
+  final int baqayaPkr;
 
   @override
-  State<ThermalPrintLook> createState() => _ThermalPrintLookState();
+  Widget build(BuildContext context) {
+    return ThermalPaperPreview(
+      reloadToken: Object.hash(
+        txn.tokenNo,
+        txn.proofImagePath,
+        printKind,
+        stationCopy,
+        baqayaPkr,
+      ),
+      slip: buildSaleReceiptSlip(
+        txn: txn,
+        stationCopy: stationCopy,
+        kind: printKind,
+        baqayaPkr: baqayaPkr,
+      ),
+    );
+  }
 }
 
-class _ThermalPrintLookState extends State<ThermalPrintLook> {
-  Uint8List? _mono;
+/// On-screen stand-in for burnt 80mm paper: same 576-dot 1-bit raster the head prints.
+class ThermalPaperPreview extends StatefulWidget {
+  const ThermalPaperPreview({
+    super.key,
+    required this.slip,
+    this.reloadToken,
+    this.caption = '80mm thermal paper · 576 dots',
+  });
+
+  final Widget slip;
+  final Object? reloadToken;
+  final String caption;
+
+  @override
+  State<ThermalPaperPreview> createState() => _ThermalPaperPreviewState();
+}
+
+class _ThermalPaperPreviewState extends State<ThermalPaperPreview> {
+  ui.Image? _dots;
   Object? _error;
   int _buildGen = 0;
 
@@ -214,18 +252,22 @@ class _ThermalPrintLookState extends State<ThermalPrintLook> {
   }
 
   @override
-  void didUpdateWidget(ThermalPrintLook oldWidget) {
+  void didUpdateWidget(ThermalPaperPreview oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.txn.tokenNo != widget.txn.tokenNo ||
-        oldWidget.txn.proofImagePath != widget.txn.proofImagePath ||
-        oldWidget.proofJpeg != widget.proofJpeg ||
-        oldWidget.stationCopy != widget.stationCopy) {
+    if (oldWidget.reloadToken != widget.reloadToken) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         unawaited(_rebuild());
       });
     }
   }
 
+  @override
+  void dispose() {
+    _dots?.dispose();
+    super.dispose();
+  }
+
+  /// Captures the slip the same way print does, then paints the 1-bit paper.
   Future<void> _rebuild() async {
     final int gen = ++_buildGen;
     try {
@@ -236,21 +278,16 @@ class _ThermalPrintLookState extends State<ThermalPrintLook> {
       }
       final Uint8List receiptPng = await captureReceiptWidget(
         context: context,
-        child: buildSaleReceiptSlip(
-          txn: widget.txn,
-          stationCopy: widget.stationCopy,
-          kind: widget.printKind,
-        ),
+        child: widget.slip,
       );
-      final Uint8List mono = await compute(composeThermalPreviewJob, <Object?>[
-        Uint8List.fromList(receiptPng),
-        null,
-      ]);
+      final ui.Image dots = await thermalSimulatorImageFromPng(receiptPng);
       if (!mounted || gen != _buildGen) {
+        dots.dispose();
         return;
       }
       setState(() {
-        _mono = mono;
+        _dots?.dispose();
+        _dots = dots;
         _error = null;
       });
     } catch (error, stack) {
@@ -266,31 +303,94 @@ class _ThermalPrintLookState extends State<ThermalPrintLook> {
 
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
-      color: const Color(0xFFFFFFFF),
-      child: _mono == null
-          ? Center(
-              child: _error == null
-                  ? const CircularProgressIndicator()
-                  : Text(
-                      'Could not build thermal preview.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontFamily: ReceiptCopy.latinFontFamily,
-                        fontSize: 12,
-                        color: Theme.of(context).colorScheme.error,
-                      ),
-                    ),
-            )
-          : FittedBox(
-              fit: BoxFit.contain,
-              child: Image.memory(
-                _mono!,
-                gaplessPlayback: true,
-                filterQuality: FilterQuality.medium,
+    return DecoratedBox(
+      decoration: const BoxDecoration(color: Color(0xFF3A3531)),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              widget.caption,
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                fontFamily: ReceiptCopy.latinFontFamily,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFFF7F5F0),
               ),
             ),
+            const SizedBox(height: 12),
+            Center(child: _paper()),
+          ],
+        ),
+      ),
     );
+  }
+
+  /// Draws the 576-dot slip at 380–420 logical px so strokes stay solid on screen.
+  Widget _paper() {
+    final ui.Image? dots = _dots;
+    if (dots == null) {
+      return SizedBox(
+        height: 420,
+        child: Center(
+          child: _error == null
+              ? const CircularProgressIndicator()
+              : Text(
+                  'Could not build thermal preview.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontFamily: ReceiptCopy.latinFontFamily,
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                ),
+        ),
+      );
+    }
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final double maxW = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : 420;
+        final double width = thermalPreviewCardWidth(maxW);
+        final double height = dots.height * (width / dots.width);
+        return ColoredBox(
+          color: const Color(0xFFF7F5F0),
+          child: CustomPaint(
+            size: Size(width, height),
+            painter: _ThermalPreviewPainter(dots),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Scales the 576-dot buffer to the card with medium filtering, like paper grain.
+class _ThermalPreviewPainter extends CustomPainter {
+  const _ThermalPreviewPainter(this.image);
+
+  final ui.Image image;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Paint paint = Paint()
+      ..filterQuality = FilterQuality.medium
+      ..isAntiAlias = false;
+    canvas.drawImageRect(
+      image,
+      Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
+      Offset.zero & size,
+      paint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _ThermalPreviewPainter oldDelegate) {
+    return oldDelegate.image != image;
   }
 }
 
@@ -401,6 +501,11 @@ List<ThermalReceiptDetail> saleReceiptDetails(
       const ThermalReceiptDetail(label: 'Status', value: 'Account pending'),
     );
   }
+  if (txn.isPaymentPending) {
+    rows.add(
+      const ThermalReceiptDetail(label: 'Status', value: 'Payment not chosen'),
+    );
+  }
   switch (txn.payment) {
     case PaymentMethod.bankAccount:
     case PaymentMethod.easyPaisa:
@@ -424,6 +529,7 @@ List<ThermalReceiptDetail> saleReceiptDetails(
       }
       break;
     case PaymentMethod.cash:
+    case PaymentMethod.pending:
       break;
     case PaymentMethod.udhaar:
       final double accountShown = txn.accountAmount + txn.pendingAccountAmount;
@@ -600,10 +706,7 @@ class SaleReceiptPreviewDialog extends StatefulWidget {
 }
 
 class _SaleReceiptPreviewDialogState extends State<SaleReceiptPreviewDialog> {
-  final GlobalKey _previewKey = GlobalKey();
   bool _busy = false;
-  bool _stationCapture = false;
-  bool _forPrint = false;
 
   ReceiptTicket get _ticket => ReceiptTicket.fromTransaction(widget.txn);
 
@@ -615,7 +718,6 @@ class _SaleReceiptPreviewDialogState extends State<SaleReceiptPreviewDialog> {
     }
     setState(() {
       _busy = true;
-      _forPrint = true;
     });
     try {
       final Uint8List customerPng = await captureReceiptWidget(
@@ -682,9 +784,6 @@ class _SaleReceiptPreviewDialogState extends State<SaleReceiptPreviewDialog> {
       if (!mounted) {
         return;
       }
-      setState(() {
-        _forPrint = false;
-      });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Could not print receipt. $error')),
       );
@@ -700,17 +799,23 @@ class _SaleReceiptPreviewDialogState extends State<SaleReceiptPreviewDialog> {
   @override
   Widget build(BuildContext context) {
     final DispensrTokens tokens = DispensrTokens.of(context);
+    final double screenH = MediaQuery.sizeOf(context).height;
+    final double dialogH = (screenH * 0.88).clamp(560, 1200);
     return Dialog(
       backgroundColor: tokens.card,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(tokens.radius20),
       ),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420, maxHeight: 720),
+        constraints: BoxConstraints(
+          minWidth: 380,
+          maxWidth: 420,
+          minHeight: dialogH < 760 ? dialogH : 760,
+          maxHeight: dialogH,
+        ),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
           child: Column(
-            mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               Row(
                 children: <Widget>[
@@ -734,39 +839,14 @@ class _SaleReceiptPreviewDialogState extends State<SaleReceiptPreviewDialog> {
                 ],
               ),
               const SizedBox(height: 8),
-              Flexible(
+              Expanded(
                 child: SingleChildScrollView(
-                  child: Center(
-                    child: ThermalReceiptCapture(
-                      captureKey: _previewKey,
-                      child: ThermalReceiptView(
-                        ticket: _ticket,
-                        forPrint: _forPrint,
-                        showFooter: ReceiptCopy.showFooterFor(
-                          payment: widget.txn.payment,
-                          stationCopy: _stationCapture,
-                        ),
-                        copyBanner: ReceiptCopy.bannerFor(
-                          payment: widget.txn.payment,
-                          stationCopy: _stationCapture,
-                          kind: widget.printKind,
-                          recovered: widget.txn.isRecoveredSale,
-                        ),
-                        details: saleReceiptDetails(
-                          widget.txn,
-                          baqayaPkr: widget.baqayaPkr,
-                        ),
-                        handwritingLines: saleReceiptHandwriting(
-                          txn: widget.txn,
-                          stationCopy: _stationCapture,
-                          kind: widget.printKind,
-                        ),
-                        proofImage: saleProofPreviewImage(
-                          widget.txn,
-                          stationCopy: _stationCapture,
-                        ),
-                      ),
-                    ),
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: ThermalPrintLook(
+                    txn: widget.txn,
+                    printKind: widget.printKind,
+                    baqayaPkr: widget.baqayaPkr,
+                    stationCopy: false,
                   ),
                 ),
               ),
@@ -830,6 +910,120 @@ ThermalReceiptView screenshotCopyReceipt({
       ThermalReceiptDetail(label: 'Operator', value: facts.operatorName),
     ],
   );
+}
+
+/// On-screen stand-in for the 576-dot thermal slip. [proofBytes] in thermal
+/// mode is the spooler's 1-bit PNG, drawn without smoothing.
+class ThermalPrinterSimulator extends StatelessWidget {
+  const ThermalPrinterSimulator({
+    super.key,
+    required this.facts,
+    required this.thermal,
+    this.proofBytes,
+  });
+
+  final ScreenshotCopyFacts facts;
+  final bool thermal;
+  final Uint8List? proofBytes;
+
+  @override
+  Widget build(BuildContext context) {
+    final Uint8List? dots = proofBytes;
+    final Color paper = ThermalReceiptView._paper;
+    return ColoredBox(
+      color: paper,
+      child: SizedBox(
+        width: ThermalReceiptView.width,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            const _SquareDashEdge(),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  _UrduText(
+                    ReceiptCopy.stationNameUrdu,
+                    size: ThermalReceiptView._titleSize,
+                    weight: FontWeight.w800,
+                    color: ThermalReceiptView._ink,
+                    height: 1.85,
+                    crisp: thermal,
+                  ),
+                  const SizedBox(height: 10),
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      ReceiptCopy.screenshotCopyBanner,
+                      textAlign: TextAlign.center,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: ReceiptCopy.latinFontFamily,
+                        fontWeight: FontWeight.w700,
+                        fontSize: ThermalReceiptView._bannerSize,
+                        height: 1.25,
+                        letterSpacing: 0.6,
+                        color: ThermalReceiptView._ink,
+                      ),
+                    ),
+                  ),
+                  _DetailRow(label: 'TKN', value: facts.tokenLabel),
+                  _DetailRow(label: 'Customer Name', value: facts.customerName),
+                  _DetailRow(
+                    label: 'Account Amount',
+                    value: formatPkr(facts.accountAmountPkr),
+                  ),
+                  _DetailRow(label: 'Operator', value: facts.operatorName),
+                  const SizedBox(height: 8),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: paper,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: ThermalReceiptView._ink,
+                        width: 1.6,
+                      ),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(6),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: dots == null
+                            ? const SizedBox(
+                                height: 220,
+                                child: Center(
+                                  child: SizedBox(
+                                    width: 22,
+                                    height: 22,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
+                                ),
+                              )
+                            : Image.memory(
+                                dots,
+                                fit: BoxFit.fitWidth,
+                                gaplessPlayback: true,
+                                filterQuality: thermal
+                                    ? FilterQuality.none
+                                    : FilterQuality.medium,
+                              ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const _SquareDashEdge(),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 Future<Uint8List?> captureScreenshotCopyPng({
@@ -962,7 +1156,7 @@ class ThermalReceiptView extends StatelessWidget {
     this.proofMinHeight = 280,
   });
 
-  static const double width = 456;
+  static const double width = 576;
   static const double _legacyWidth = 272;
   static const double _bodyScale = width / _legacyWidth * 0.95;
   static const double _textScale = 1.04;
@@ -976,9 +1170,8 @@ class ThermalReceiptView extends StatelessWidget {
   /// Title-to-date gap on the cash sale slip (no copy banner).
   static const double _headerGap = 17;
 
-  /// SegmentLcd.receipt block: bezel + glass pad + AMOUNT/LITERS/RATE.
-  static const double _lcdBlockHeight =
-      5 * 2 + 8 * 2 + 46 + 3 * 2 + 1 + 42 + 2 + 8 + 20;
+  /// Rounded stroke LCD: 3.5 border, 16 radius, 14px gaps around AMOUNT divider.
+  static const double _lcdBlockHeight = 7 + 20 + 46 + 31 + 54 + 14 + 26;
 
   static const double _detailRowExtent = _detailSize + 6;
 
@@ -988,9 +1181,32 @@ class ThermalReceiptView extends StatelessWidget {
 
   static const Color _paper = Color(ColorData.paper);
   static const Color _ink = Color(ColorData.ink);
-  static const Color _muted = Color(0xFF6F6560);
-  static const Color _steel = Color(ColorData.steel);
   static const Color _rule = Color(0x06211C1A);
+
+  /// Hard-edge Latin for the 1-bit head — no gray halo around Date/Token rows.
+  static TextStyle _latinStyle({
+    required FontWeight weight,
+    required double size,
+    bool crisp = false,
+    Color color = _ink,
+    double height = 1.2,
+    double letterSpacing = 0,
+  }) {
+    return TextStyle(
+      fontFamily: ReceiptCopy.latinFontFamily,
+      fontWeight: weight,
+      fontSize: size,
+      height: height,
+      letterSpacing: letterSpacing,
+      color: crisp ? null : color,
+      foreground: crisp
+          ? (Paint()
+              ..color = color
+              ..isAntiAlias = false
+              ..filterQuality = FilterQuality.none)
+          : null,
+    );
+  }
 
   final String dateLabel;
   final String timeLabel;
@@ -1049,7 +1265,7 @@ class ThermalReceiptView extends StatelessWidget {
             CustomPaint(
               painter: const _PaperRulePainter(color: _rule),
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+                padding: const EdgeInsets.fromLTRB(14, 24, 14, 24),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1057,9 +1273,10 @@ class ThermalReceiptView extends StatelessWidget {
                     _UrduText(
                       ReceiptCopy.stationNameUrdu,
                       size: _titleSize,
-                      weight: FontWeight.w700,
+                      weight: FontWeight.w800,
                       color: _ink,
-                      height: 1.55,
+                      height: 1.85,
+                      crisp: forPrint,
                     ),
                     if (banner.isEmpty)
                       const SizedBox(height: _headerGap)
@@ -1072,13 +1289,12 @@ class ThermalReceiptView extends StatelessWidget {
                           textAlign: TextAlign.center,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontFamily: ReceiptCopy.latinFontFamily,
-                            fontWeight: FontWeight.w700,
-                            fontSize: _bannerSize,
+                          style: _latinStyle(
+                            weight: FontWeight.w800,
+                            size: _bannerSize,
+                            crisp: forPrint,
                             height: 1.25,
                             letterSpacing: 0.6,
-                            color: _ink,
                           ),
                         ),
                       ),
@@ -1091,11 +1307,10 @@ class ThermalReceiptView extends StatelessWidget {
                               'Date  $dateLabel',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontFamily: ReceiptCopy.latinFontFamily,
-                                fontWeight: FontWeight.w600,
-                                fontSize: _latinSize,
-                                color: _ink,
+                              style: _latinStyle(
+                                weight: FontWeight.w800,
+                                size: _latinSize,
+                                crisp: forPrint,
                               ),
                             ),
                           ),
@@ -1103,7 +1318,7 @@ class ThermalReceiptView extends StatelessWidget {
                             width: 6,
                             height: 6,
                             decoration: const BoxDecoration(
-                              color: _steel,
+                              color: _ink,
                               shape: BoxShape.circle,
                             ),
                           ),
@@ -1112,11 +1327,10 @@ class ThermalReceiptView extends StatelessWidget {
                             badge,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontFamily: ReceiptCopy.latinFontFamily,
-                              fontWeight: FontWeight.w600,
-                              fontSize: _latinSize,
-                              color: _steel,
+                            style: _latinStyle(
+                              weight: FontWeight.w800,
+                              size: _latinSize,
+                              crisp: forPrint,
                             ),
                           ),
                         ],
@@ -1129,11 +1343,10 @@ class ThermalReceiptView extends StatelessWidget {
                               'Time  $timeLabel',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontFamily: ReceiptCopy.latinFontFamily,
-                                fontWeight: FontWeight.w600,
-                                fontSize: _latinSize,
-                                color: _ink,
+                              style: _latinStyle(
+                                weight: FontWeight.w800,
+                                size: _latinSize,
+                                crisp: forPrint,
                               ),
                             ),
                           ),
@@ -1141,11 +1354,10 @@ class ThermalReceiptView extends StatelessWidget {
                             '$referenceLabel  $referenceValue',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontFamily: ReceiptCopy.latinFontFamily,
-                              fontWeight: FontWeight.w500,
-                              fontSize: _latinSize,
-                              color: _ink,
+                            style: _latinStyle(
+                              weight: FontWeight.w800,
+                              size: _latinSize,
+                              crisp: forPrint,
                             ),
                           ),
                         ],
@@ -1172,7 +1384,11 @@ class ThermalReceiptView extends StatelessWidget {
                           ],
                           const SizedBox(height: 10),
                           for (final ThermalReceiptDetail row in details)
-                            _DetailRow(label: row.label, value: row.value),
+                            _DetailRow(
+                              label: row.label,
+                              value: row.value,
+                              crisp: forPrint,
+                            ),
                         ],
                       ),
                     ),
@@ -1227,11 +1443,10 @@ class ThermalReceiptView extends StatelessWidget {
                           child: Text(
                             line,
                             textAlign: TextAlign.left,
-                            style: const TextStyle(
-                              fontFamily: ReceiptCopy.latinFontFamily,
-                              fontWeight: FontWeight.w600,
-                              fontSize: _latinSize,
-                              color: _ink,
+                            style: _latinStyle(
+                              weight: FontWeight.w800,
+                              size: _latinSize,
+                              crisp: forPrint,
                             ),
                           ),
                         ),
@@ -1239,13 +1454,25 @@ class ThermalReceiptView extends StatelessWidget {
                     ],
                     if (showFooter) ...<Widget>[
                       const _DashRule(color: Color(0x55211C1A)),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 12),
                       for (int i = 0; i < footer.lines.length; i++) ...<Widget>[
-                        if (i > 0) const SizedBox(height: 2),
+                        if (i > 0)
+                          SizedBox(
+                            height:
+                                ReceiptFooterSettings.isLatinLine(
+                                  footer.lines[i],
+                                )
+                                ? 6
+                                : 10,
+                          ),
                         _ReceiptFooterLine(
                           text: footer.lines[i],
                           fontSize: footer.fontSize,
-                          lineHeight: footer.lineHeight,
+                          lineHeight: footer.lineHeight < 1.85
+                              ? 1.85
+                              : footer.lineHeight,
+                          weight: FontWeight.w800,
+                          crisp: forPrint,
                         ),
                       ],
                     ],
@@ -1278,10 +1505,15 @@ class _ThermalReceiptWatching extends ConsumerWidget {
 }
 
 class _DetailRow extends StatelessWidget {
-  const _DetailRow({required this.label, required this.value});
+  const _DetailRow({
+    required this.label,
+    required this.value,
+    this.crisp = false,
+  });
 
   final String label;
   final String value;
+  final bool crisp;
 
   @override
   Widget build(BuildContext context) {
@@ -1293,11 +1525,10 @@ class _DetailRow extends StatelessWidget {
             label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              fontFamily: ReceiptCopy.latinFontFamily,
-              fontWeight: FontWeight.w500,
-              fontSize: ThermalReceiptView._detailSize,
-              color: ThermalReceiptView._muted,
+            style: ThermalReceiptView._latinStyle(
+              weight: FontWeight.w800,
+              size: ThermalReceiptView._detailSize,
+              crisp: crisp,
             ),
           ),
           const SizedBox(width: 8),
@@ -1307,11 +1538,10 @@ class _DetailRow extends StatelessWidget {
               textAlign: TextAlign.right,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontFamily: ReceiptCopy.latinFontFamily,
-                fontWeight: FontWeight.w700,
-                fontSize: ThermalReceiptView._detailSize,
-                color: ThermalReceiptView._ink,
+              style: ThermalReceiptView._latinStyle(
+                weight: FontWeight.w800,
+                size: ThermalReceiptView._detailSize,
+                crisp: crisp,
               ),
             ),
           ),
@@ -1326,11 +1556,15 @@ class _ReceiptFooterLine extends StatelessWidget {
     required this.text,
     required this.fontSize,
     required this.lineHeight,
+    this.weight = FontWeight.w700,
+    this.crisp = false,
   });
 
   final String text;
   final double fontSize;
   final double lineHeight;
+  final FontWeight weight;
+  final bool crisp;
 
   @override
   Widget build(BuildContext context) {
@@ -1340,12 +1574,11 @@ class _ReceiptFooterLine extends StatelessWidget {
         textAlign: TextAlign.center,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
-        style: TextStyle(
-          fontFamily: ReceiptCopy.latinFontFamily,
-          fontWeight: FontWeight.w700,
-          fontSize: fontSize,
+        style: ThermalReceiptView._latinStyle(
+          weight: weight,
+          size: fontSize,
+          crisp: crisp,
           height: lineHeight,
-          color: ThermalReceiptView._ink,
         ),
       );
     }
@@ -1354,7 +1587,8 @@ class _ReceiptFooterLine extends StatelessWidget {
       size: fontSize,
       color: ThermalReceiptView._ink,
       height: lineHeight,
-      maxLines: 1,
+      weight: weight,
+      crisp: crisp,
     );
   }
 }
@@ -1367,6 +1601,7 @@ class _UrduText extends StatelessWidget {
     this.weight = FontWeight.w400,
     this.height = 1.85,
     this.maxLines,
+    this.crisp = false,
   });
 
   final String text;
@@ -1375,6 +1610,7 @@ class _UrduText extends StatelessWidget {
   final FontWeight weight;
   final double height;
   final int? maxLines;
+  final bool crisp;
 
   @override
   Widget build(BuildContext context) {
@@ -1384,14 +1620,22 @@ class _UrduText extends StatelessWidget {
         text,
         textAlign: TextAlign.center,
         maxLines: maxLines,
-        overflow: maxLines == null ? TextOverflow.clip : TextOverflow.ellipsis,
+        overflow: maxLines == null
+            ? TextOverflow.visible
+            : TextOverflow.ellipsis,
         style: TextStyle(
           fontFamily: ReceiptCopy.urduFontFamily,
           fontFamilyFallback: const <String>[ReceiptCopy.latinFontFamily],
           fontWeight: weight,
           fontSize: size,
           height: height,
-          color: color,
+          color: crisp ? null : color,
+          foreground: crisp
+              ? (Paint()
+                  ..color = color
+                  ..isAntiAlias = false
+                  ..filterQuality = FilterQuality.none)
+              : null,
         ),
       ),
     );

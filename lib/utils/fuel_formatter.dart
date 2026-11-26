@@ -7,8 +7,8 @@ import '../core/decimal_display.dart';
 /// Never use these helpers inside models, repositories, or calculation
 /// functions.
 ///
-/// Rupees are whole numbers. Liters and average rate are truncated to 2
-/// decimal places for display (never rounded). Storage keeps 13 places.
+/// Rupees, liters, and rate are shown by cutting extra digits.
+/// Nothing on screen is rounded. Storage keeps 13 places.
 class FuelFormatter {
   FuelFormatter._();
 
@@ -19,12 +19,14 @@ class FuelFormatter {
     'en_US',
   );
 
+  /// Whole rupees with the paisa cut off, for labels that say Rs.
   static String formatCurrency(double amount) {
-    return 'Rs. ${_whole.format(amount.round())}';
+    return 'Rs. ${_whole.format(_cutRupees(amount))}';
   }
 
+  /// Whole rupees with the paisa cut off, for table cells.
   static String formatTableCurrency(double amount) {
-    return _whole.format(amount.round());
+    return _whole.format(_cutRupees(amount));
   }
 
   static String formatVolume(double liters) {
@@ -52,11 +54,12 @@ class FuelFormatter {
     return '${formatAverageRateValue(rate)} / L';
   }
 
+  /// Live amount with the fraction cut off. 5460.90 shows as 5460.
   static String lcdAmount(double value) {
-    return _lcdWhole.format(value.round());
+    return _lcdWhole.format(_cutRupees(value));
   }
 
-  /// Live dispenser rupees: whole PKR, no decimal places.
+  /// Live dispenser rupees: whole PKR, fraction cut off, not rounded.
   static String lcdDispenserAmount(double value) {
     return lcdAmount(value);
   }
@@ -90,12 +93,17 @@ class FuelFormatter {
     return _fieldFuel.format(value);
   }
 
-  /// Whole-number amount for the Amount text field, with grouping commas.
+  /// Whole-number amount for the Amount text field, with the paisa cut off.
   static String fieldAmount(double value) {
     if (value == 0) {
       return '';
     }
-    return _whole.format(value.round());
+    return _whole.format(_cutRupees(value));
+  }
+
+  /// Drops everything after the decimal. 10.9 stays 10.
+  static int _cutRupees(double value) {
+    return value.truncate();
   }
 
   static double parseGrouped(String text) {

@@ -266,6 +266,7 @@ class _PendingAccountDialog extends ConsumerStatefulWidget {
 
 class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
   late final TextEditingController _cash;
+  late final TextEditingController _udhaar;
   late final TextEditingController _account;
   late String _proofPath;
   bool _syncing = false;
@@ -283,7 +284,15 @@ class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
     final int account = _fromUdhaar
         ? received
         : (received > 0 ? received : (_sale - cash));
+    final int udhaar = _fromUdhaar
+        ? udhaarCreditRupees(
+            saleAmount: _sale.toDouble(),
+            cashAmount: cash.toDouble(),
+            accountAmount: account.toDouble(),
+          )
+        : 0;
     _cash = TextEditingController(text: cash == 0 ? '' : '$cash');
+    _udhaar = TextEditingController(text: udhaar == 0 ? '' : '$udhaar');
     _account = TextEditingController(text: account == 0 ? '' : '$account');
     _proofPath = widget.txn.proofImagePath.trim();
   }
@@ -291,6 +300,7 @@ class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
   @override
   void dispose() {
     _cash.dispose();
+    _udhaar.dispose();
     _account.dispose();
     super.dispose();
   }
@@ -315,6 +325,11 @@ class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
     return account < 0 ? 0 : account;
   }
 
+  int _parsedUdhaar() {
+    final int udhaar = int.tryParse(_udhaar.text.trim()) ?? 0;
+    return udhaar < 0 ? 0 : udhaar;
+  }
+
   int get _baqayaRupees {
     return accountOverpayBaqaya(
       saleAmount: _sale.toDouble(),
@@ -322,14 +337,68 @@ class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
     );
   }
 
+  /// Keeps Cash, Udhaar, and Account equal to the ticket while the operator edits.
+  void _syncUdhaarSplit({required String edited}) {
+    int cash = _parsedCash();
+    int udhaar = _parsedUdhaar();
+    int account = _parsedAccount();
+    if (edited == 'cash') {
+      cash = cash.clamp(0, _sale);
+      final int room = _sale - cash;
+      if (account > room) {
+        account = room;
+        udhaar = 0;
+      } else {
+        udhaar = room - account;
+      }
+    } else if (edited == 'udhaar') {
+      udhaar = udhaar.clamp(0, _sale);
+      if (cash + udhaar > _sale) {
+        cash = _sale - udhaar;
+      }
+      account = _sale - cash - udhaar;
+    } else {
+      if (account > _sale) {
+        cash = 0;
+        udhaar = 0;
+      } else {
+        account = account.clamp(0, _sale);
+        final int room = _sale - account;
+        if (cash > room) {
+          cash = room;
+          udhaar = 0;
+        } else {
+          udhaar = room - cash;
+        }
+      }
+    }
+    _setField(_cash, cash);
+    _setField(_udhaar, udhaar);
+    _setField(_account, account);
+  }
+
   void _onCashChanged(String _) {
     if (_syncing) {
       return;
     }
     _syncing = true;
-    final int cash = _parsedCash();
-    _setField(_cash, cash);
-    _setField(_account, _sale - cash);
+    if (_fromUdhaar) {
+      _syncUdhaarSplit(edited: 'cash');
+    } else {
+      final int cash = _parsedCash();
+      _setField(_cash, cash);
+      _setField(_account, _sale - cash);
+    }
+    _syncing = false;
+    setState(() {});
+  }
+
+  void _onUdhaarChanged(String _) {
+    if (_syncing || !_fromUdhaar) {
+      return;
+    }
+    _syncing = true;
+    _syncUdhaarSplit(edited: 'udhaar');
     _syncing = false;
     setState(() {});
   }
@@ -339,12 +408,16 @@ class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
       return;
     }
     _syncing = true;
-    final int account = _parsedAccount();
-    if (account > _sale) {
-      _setField(_cash, 0);
+    if (_fromUdhaar) {
+      _syncUdhaarSplit(edited: 'account');
     } else {
-      _setField(_account, account);
-      _setField(_cash, _sale - account);
+      final int account = _parsedAccount();
+      if (account > _sale) {
+        _setField(_cash, 0);
+      } else {
+        _setField(_account, account);
+        _setField(_cash, _sale - account);
+      }
     }
     _syncing = false;
     setState(() {});
@@ -352,11 +425,23 @@ class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
 
   SaleTransaction _previewTxn() {
     if (_fromUdhaar) {
+      final ({
+        PaymentMethod payment,
+        double cashAmount,
+        double accountAmount,
+        double udhaarAmount,
+      })
+      confirmed = resolveUdhaarPendingConfirm(
+        saleAmount: widget.txn.amountPkr,
+        cashAmount: _parsedCash().toDouble(),
+        udhaarAmount: _parsedUdhaar().toDouble(),
+        accountAmount: _parsedAccount().toDouble(),
+      );
       return widget.txn.copyWith(
-        payment: PaymentMethod.udhaar,
-        cashAmount: widget.txn.cashAmount,
-        accountAmount: 0,
-        pendingAccountAmount: widget.txn.pendingAccountAmount,
+        payment: confirmed.payment,
+        cashAmount: confirmed.cashAmount,
+        accountAmount: confirmed.accountAmount,
+        pendingAccountAmount: 0,
         proofImagePath: _proofPath,
       );
     }
@@ -460,6 +545,7 @@ class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
             tokenNo: widget.txn.tokenNo,
             cashAmount: _parsedCash().toDouble(),
             pendingAccountAmount: _parsedAccount().toDouble(),
+            udhaarAmount: _fromUdhaar ? _parsedUdhaar().toDouble() : null,
           );
       if (!mounted) {
         return;
@@ -507,14 +593,14 @@ class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
         ),
       ),
       content: SizedBox(
-        width: 420,
+        width: _fromUdhaar ? 560 : 420,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
             Text(
               _fromUdhaar
-                  ? 'This Account amount is from an Udhaar sale. Confirm the transfer and add proof. Cash and Udhaar credit stay as they are.'
+                  ? 'Ticket ${formatPkr(_sale.toDouble())}. Cash, Udhaar, and Account add up to the sale. Leave Udhaar empty to save this as Account and keep it off the customer.'
                   : 'Ticket ${formatPkr(_sale.toDouble())}. Cash and Account must add up to the sale.',
               style: TextStyle(
                 fontFamily: 'Roboto',
@@ -529,7 +615,7 @@ class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
                 Expanded(
                   child: TextField(
                     controller: _cash,
-                    enabled: !_busy && !_fromUdhaar,
+                    enabled: !_busy,
                     keyboardType: TextInputType.number,
                     inputFormatters: <TextInputFormatter>[
                       FilteringTextInputFormatter.digitsOnly,
@@ -538,11 +624,26 @@ class _PendingAccountDialogState extends ConsumerState<_PendingAccountDialog> {
                     decoration: const InputDecoration(labelText: 'Cash'),
                   ),
                 ),
+                if (_fromUdhaar) ...<Widget>[
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: TextField(
+                      controller: _udhaar,
+                      enabled: !_busy,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: <TextInputFormatter>[
+                        FilteringTextInputFormatter.digitsOnly,
+                      ],
+                      onChanged: _onUdhaarChanged,
+                      decoration: const InputDecoration(labelText: 'Udhaar'),
+                    ),
+                  ),
+                ],
                 const SizedBox(width: 10),
                 Expanded(
                   child: TextField(
                     controller: _account,
-                    enabled: !_busy && !_fromUdhaar,
+                    enabled: !_busy,
                     keyboardType: TextInputType.number,
                     inputFormatters: <TextInputFormatter>[
                       FilteringTextInputFormatter.digitsOnly,

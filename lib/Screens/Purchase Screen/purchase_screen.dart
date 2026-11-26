@@ -45,6 +45,7 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
   final FocusNode submitFocus = FocusNode();
 
   bool _syncing = false;
+  bool _saving = false;
 
   @override
   void initState() {
@@ -180,11 +181,17 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
   }
 
   Future<void> _addStock() async {
+    if (_saving) {
+      return;
+    }
     if (!_inputsReady) {
       _snack('Enter quantity and rate before adding stock.');
       return;
     }
     final ({String id, String name, String pin}) operator = _operatorCreds();
+    setState(() {
+      _saving = true;
+    });
     try {
       await ref
           .read(purchaseControllerProvider)
@@ -205,6 +212,12 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
         'Could not save this purchase. Check the tank figures and try again.',
       );
       return;
+    } finally {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+        });
+      }
     }
     if (!mounted) {
       return;
@@ -377,6 +390,7 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
             ),
             _PurchaseFooter(
               canAdd: _inputsReady,
+              saving: _saving,
               submitFocus: submitFocus,
               onAddStock: _addStock,
             ),
@@ -1460,11 +1474,13 @@ class _DipTag extends StatelessWidget {
 class _PurchaseFooter extends StatelessWidget {
   const _PurchaseFooter({
     required this.canAdd,
+    required this.saving,
     required this.submitFocus,
     required this.onAddStock,
   });
 
   final bool canAdd;
+  final bool saving;
   final FocusNode submitFocus;
   final VoidCallback onAddStock;
 
@@ -1524,7 +1540,7 @@ class _PurchaseFooter extends StatelessWidget {
               child: DsPillButton(
                 label: 'Add Stock',
                 icon: Icons.check,
-                onPressed: canAdd ? onAddStock : null,
+                onPressed: canAdd && !saving ? onAddStock : null,
               ),
             );
             if (constraints.maxWidth < 640) {

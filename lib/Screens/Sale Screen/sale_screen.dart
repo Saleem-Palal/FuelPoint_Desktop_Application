@@ -19,7 +19,7 @@ import '../../features/station/presentation/station_providers.dart';
 import '../../features/station/presentation/workspace_refresh.dart';
 import '../../providers/settings_provider.dart';
 import '../Ledger Screen/ledger_screen.dart';
-import 'Widgets/pending_account_banner.dart';
+import 'Widgets/pending_payment_banner.dart';
 import 'Widgets/direct_sale_card_dialog.dart';
 import 'Widgets/Services/demo_controls_bar.dart';
 import 'Widgets/Services/dispenser_units_widget.dart';
@@ -74,8 +74,12 @@ class _SaleScreenState extends ConsumerState<SaleScreen> {
         settingsProvider.select((SettingsState settings) => settings.showUnit5),
       ),
     );
-    final bool liveShift =
-        ref.watch(shiftWorkspaceProvider).activeShift?.isOpen == true;
+    final bool liveShift = ref.watch(
+      shiftWorkspaceProvider.select(
+        (ShiftWorkspaceState workspace) =>
+            workspace.activeShift?.isOpen == true,
+      ),
+    );
     final bool onOfficeLan = ref.watch(stationLanOkProvider);
     final String networkName = stationWifiAlertName(
       ref.watch(stationOfficeSsidProvider),
@@ -112,11 +116,20 @@ class _SaleScreenState extends ConsumerState<SaleScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              const Padding(
-                padding: EdgeInsets.fromLTRB(16, 12, 16, 0),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
                 child: AppScreenHeader(
                   title: 'Sale Screen',
                   icon: Icons.local_gas_station_outlined,
+                  trailingAction: AppHeaderActionButton(
+                    label: 'Direct Sale',
+                    icon: Icons.add_card_outlined,
+                    onPressed: liveShift
+                        ? () {
+                            unawaited(showDirectSaleCard(context));
+                          }
+                        : null,
+                  ),
                 ),
               ),
               Expanded(
@@ -152,8 +165,15 @@ class _SaleScreenState extends ConsumerState<SaleScreen> {
                                   ),
                                   const SizedBox(height: 10),
                                 ],
-                                const _ShiftPeekKpis(),
-                                const SizedBox(height: 10),
+                                if (ref.watch(
+                                  settingsProvider.select(
+                                    (SettingsState settings) =>
+                                        settings.showShiftPeekKpis,
+                                  ),
+                                )) ...<Widget>[
+                                  const _ShiftPeekKpis(),
+                                  const SizedBox(height: 10),
+                                ],
                                 if (DemoControlsBar.visible) ...<Widget>[
                                   const DemoControlsBar(),
                                   const SizedBox(height: 10),
@@ -178,7 +198,7 @@ class _SaleScreenState extends ConsumerState<SaleScreen> {
                                   },
                                 ),
                                 const SizedBox(height: 10),
-                                const PendingAccountBanner(),
+                                const PendingPaymentBanner(),
                                 _TransactionsCard(
                                   onViewAll: () {
                                     unawaited(openLedgerSales(context, ref));
@@ -521,8 +541,8 @@ class _TransactionsCard extends ConsumerWidget {
                                     Text(
                                       row.isTest
                                           ? 'Test'
-                                          : row.isAccountPending
-                                          ? '${row.payment.label} · Pending'
+                                          : row.isPaymentPending
+                                          ? 'Pending'
                                           : row.payment.label,
                                     ),
                                   ),
@@ -597,9 +617,11 @@ class _TransactionsCard extends ConsumerWidget {
                                               color: tokens.ink,
                                             ),
                                           ),
-                                          if (showEdit && !row.isAccountPending)
+                                          if (showEdit)
                                             IconButton(
-                                              tooltip: 'Edit',
+                                              tooltip: row.isPaymentPending
+                                                  ? 'Set payment'
+                                                  : 'Edit',
                                               visualDensity:
                                                   VisualDensity.compact,
                                               iconSize: 18,
@@ -660,7 +682,14 @@ Future<void> _editRecent(
   WidgetRef ref,
   SaleTransaction row,
 ) async {
-  if (row.isAccountPending) {
+  if (row.isPaymentPending) {
+    final bool saved = await showSetPendingPaymentDialog(context, row);
+    if (!context.mounted || !saved) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('${formatLedgerToken(row.tokenNo)} updated')),
+    );
     return;
   }
   final bool? saved = await showDialog<bool>(
@@ -800,55 +829,18 @@ class _ShiftPeekKpisState extends ConsumerState<_ShiftPeekKpis> {
   Widget build(BuildContext context) {
     final DispensrTokens tokens = DispensrTokens.of(context);
     final ShiftWindowMetrics metrics = ref.watch(activeShiftMetricsProvider);
-    final bool liveShift =
-        ref.watch(shiftWorkspaceProvider).activeShift?.isOpen == true;
+    final bool liveShift = ref.watch(
+      shiftWorkspaceProvider.select(
+        (ShiftWorkspaceState workspace) =>
+            workspace.activeShift?.isOpen == true,
+      ),
+    );
     const String hidden = '••••••';
 
     return IntrinsicHeight(
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Material(
-            color: liveShift ? tokens.coral : tokens.card,
-            borderRadius: BorderRadius.circular(tokens.radius20),
-            child: InkWell(
-              onTap: liveShift
-                  ? () {
-                      unawaited(showDirectSaleCard(context));
-                    }
-                  : null,
-              borderRadius: BorderRadius.circular(tokens.radius20),
-              child: Container(
-                alignment: Alignment.center,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(tokens.radius20),
-                  border: liveShift ? null : Border.all(color: tokens.line),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Icon(
-                      Icons.add_card_outlined,
-                      size: 18,
-                      color: liveShift ? Colors.white : tokens.inkMuted,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Direct Sale',
-                      style: TextStyle(
-                        fontFamily: 'Roboto',
-                        fontWeight: FontWeight.w700,
-                        fontSize: 13,
-                        color: liveShift ? Colors.white : tokens.inkMuted,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
           Expanded(
             child: _PeekKpiCard(
               tokens: tokens,

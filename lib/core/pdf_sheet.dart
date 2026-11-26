@@ -119,7 +119,7 @@ class PdfSheet {
     );
   }
 
-  void section(String label) {
+  void section(String label, {double fontSize = 8}) {
     gap(12);
     _blocks.add(
       _Block(
@@ -128,7 +128,7 @@ class PdfSheet {
           style: pw.TextStyle(
             color: PdfPalette.muted,
             font: bold,
-            fontSize: 8,
+            fontSize: fontSize,
             fontWeight: pw.FontWeight.bold,
             letterSpacing: 0.7,
           ),
@@ -165,7 +165,12 @@ class PdfSheet {
     );
   }
 
-  void note(String text, {PdfColor? color, bool boldText = false}) {
+  void note(
+    String text, {
+    PdfColor? color,
+    bool boldText = false,
+    double fontSize = 8,
+  }) {
     final String safe = _safe(text);
     if (safe.isEmpty) {
       return;
@@ -180,7 +185,7 @@ class PdfSheet {
             style: pw.TextStyle(
               color: color ?? PdfPalette.ink,
               font: boldText ? bold : regular,
-              fontSize: 8,
+              fontSize: fontSize,
               fontWeight: boldText ? pw.FontWeight.bold : pw.FontWeight.normal,
             ),
           ),
@@ -190,7 +195,12 @@ class PdfSheet {
     );
   }
 
-  void kv(String label, String value) {
+  void kv(
+    String label,
+    String value, {
+    double labelFontSize = 8,
+    double valueFontSize = 9,
+  }) {
     final String safe = _safe(value);
     final List<String> lines = <String>[];
     for (final String raw in safe.split('\n')) {
@@ -229,7 +239,7 @@ class PdfSheet {
                     style: pw.TextStyle(
                       color: PdfPalette.muted,
                       font: bold,
-                      fontSize: 8,
+                      fontSize: labelFontSize,
                       fontWeight: pw.FontWeight.bold,
                       letterSpacing: 0.5,
                     ),
@@ -245,7 +255,7 @@ class PdfSheet {
                           style: pw.TextStyle(
                             color: PdfPalette.ink,
                             font: bold,
-                            fontSize: 9,
+                            fontSize: valueFontSize,
                             fontWeight: pw.FontWeight.bold,
                           ),
                         ),
@@ -261,7 +271,7 @@ class PdfSheet {
     }
   }
 
-  void totals(String left, String right) {
+  void totals(String left, String right, {double fontSize = 9}) {
     _blocks.add(
       _Block(
         pw.Row(
@@ -272,7 +282,7 @@ class PdfSheet {
               style: pw.TextStyle(
                 color: PdfPalette.ink,
                 font: bold,
-                fontSize: 9,
+                fontSize: fontSize,
                 fontWeight: pw.FontWeight.bold,
               ),
             ),
@@ -281,7 +291,7 @@ class PdfSheet {
               style: pw.TextStyle(
                 color: PdfPalette.ink,
                 font: bold,
-                fontSize: 9,
+                fontSize: fontSize,
                 fontWeight: pw.FontWeight.bold,
               ),
             ),
@@ -306,11 +316,19 @@ class PdfSheet {
       vertical: 3,
     ),
     PdfColor? headerInk,
+    bool boldData = false,
+    double? dataFontSize,
   }) {
     if (rows.isEmpty) {
       note('No rows');
       return;
     }
+    // Headers keep [fontSize]; body rows use [dataFontSize] when set (pagination uses both heights).
+    final double bodyFontSize = dataFontSize ?? fontSize;
+    final double headerRowHeight =
+        fontSize * 1.15 + padding.top + padding.bottom + 1;
+    final double dataRowHeight =
+        bodyFontSize * 1.15 + padding.top + padding.bottom + 1;
     _blocks.add(
       _Block.table(
         _TableSpec(
@@ -320,17 +338,20 @@ class PdfSheet {
               ? pdfContentColumnFlex(
                   headers: headers,
                   rows: rows,
-                  fontSize: fontSize,
+                  fontSize: bodyFontSize,
                   horizontalPadding: padding.left + padding.right,
                 )
               : flex,
           numeric: numeric ?? const <int>{},
           fontSize: fontSize,
-          rowHeight: fontSize * 1.15 + padding.top + padding.bottom + 1,
+          dataFontSize: bodyFontSize,
+          headerRowHeight: headerRowHeight,
+          dataRowHeight: dataRowHeight,
           caption: caption,
           grid: grid,
           padding: padding,
           headerInk: headerInk ?? PdfPalette.muted,
+          boldData: boldData,
         ),
       ),
     );
@@ -427,9 +448,12 @@ class PdfSheet {
       final double space = budget - cursor.used;
       final bool showCaption = !captionShown;
       final double captionHeight = showCaption ? 18 : 0;
-      final int fit =
-          ((space - captionHeight - spec.rowHeight - 4) / spec.rowHeight)
-              .floor();
+      final int fit = ((space -
+                  captionHeight -
+                  spec.headerRowHeight -
+                  4) /
+              spec.dataRowHeight)
+          .floor();
       if (fit < 1) {
         if (cursor.blocks.isEmpty) {
           final int forced = math.min(1, spec.rows.length - index);
@@ -457,7 +481,10 @@ class PdfSheet {
   }
 
   double _sliceHeight(_TableSpec spec, int rows, {required bool showCaption}) {
-    return (showCaption ? 18 : 0) + spec.rowHeight * (rows + 1) + 2;
+    return (showCaption ? 18 : 0) +
+        spec.headerRowHeight +
+        spec.dataRowHeight * rows +
+        2;
   }
 
   void _appendSlice(
@@ -475,7 +502,7 @@ class PdfSheet {
           style: pw.TextStyle(
             color: PdfPalette.ink,
             font: bold,
-            fontSize: 8,
+            fontSize: spec.fontSize,
             fontWeight: pw.FontWeight.bold,
             letterSpacing: 0.5,
           ),
@@ -490,9 +517,11 @@ class PdfSheet {
         flex: spec.flex,
         numeric: spec.numeric,
         fontSize: spec.fontSize,
+        dataFontSize: spec.dataFontSize,
         padding: spec.padding,
         grid: spec.grid,
         headerInk: spec.headerInk,
+        boldData: spec.boldData,
       ),
     );
     current.add(
@@ -702,9 +731,11 @@ class PdfSheet {
     required Map<int, double>? flex,
     required Set<int> numeric,
     required double fontSize,
+    required double dataFontSize,
     required pw.EdgeInsets padding,
     required bool grid,
     required PdfColor headerInk,
+    required bool boldData,
   }) {
     return pw.Table(
       border: grid
@@ -761,8 +792,10 @@ class PdfSheet {
                         : pw.TextAlign.left,
                     style: pw.TextStyle(
                       color: PdfPalette.ink,
-                      font: regular,
-                      fontSize: fontSize,
+                      font: boldData ? bold : regular,
+                      fontSize: dataFontSize,
+                      fontWeight:
+                          boldData ? pw.FontWeight.bold : pw.FontWeight.normal,
                     ),
                   ),
                 ),
@@ -870,11 +903,14 @@ class _TableSpec {
     required this.flex,
     required this.numeric,
     required this.fontSize,
-    required this.rowHeight,
+    required this.dataFontSize,
+    required this.headerRowHeight,
+    required this.dataRowHeight,
     required this.caption,
     required this.grid,
     required this.padding,
     required this.headerInk,
+    this.boldData = false,
   });
 
   final List<String> headers;
@@ -882,9 +918,12 @@ class _TableSpec {
   final Map<int, double>? flex;
   final Set<int> numeric;
   final double fontSize;
-  final double rowHeight;
+  final double dataFontSize;
+  final double headerRowHeight;
+  final double dataRowHeight;
   final String? caption;
   final bool grid;
   final pw.EdgeInsets padding;
   final PdfColor headerInk;
+  final bool boldData;
 }

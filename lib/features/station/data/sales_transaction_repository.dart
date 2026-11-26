@@ -158,6 +158,13 @@ class SalesTransactionRepository {
     return fromRow(row);
   }
 
+  /// Tickets saved when fueling stopped, still waiting for cash, udhaar, or account.
+  Future<List<SaleTransaction>> pendingPayment() async {
+    final List<Map<String, Object?>> rows = await _db
+        .queryPendingPaymentSales();
+    return rows.map(fromRow).toList();
+  }
+
   Future<List<SaleTransaction>> pendingAccount() async {
     final List<Map<String, Object?>> rows = await _db
         .queryPendingAccountSales();
@@ -169,12 +176,14 @@ class SalesTransactionRepository {
     required double receivedAmount,
     double? cashAmount,
     PaymentMethod? payment,
+    bool adjustUdhaarLedger = false,
   }) async {
     await _db.confirmPendingAccount(
       token: formatLedgerToken(tokenNo),
       receivedAmount: receivedAmount,
       cashAmount: cashAmount,
       paymentMethod: payment?.label,
+      adjustUdhaarLedger: adjustUdhaarLedger,
     );
     return byToken(tokenNo);
   }
@@ -275,6 +284,22 @@ class SalesTransactionRepository {
       }
     }
     return nextSequence;
+  }
+
+  Future<bool> reviseOpenCashFill({
+    required int tokenNo,
+    required double volumeLiters,
+    required double amountPkr,
+    required double previousLiters,
+    required double closingMeter,
+  }) {
+    return _db.reviseOpenCashFill(
+      token: formatLedgerToken(tokenNo),
+      volumeLiters: volumeLiters,
+      amountPkr: amountPkr,
+      previousLiters: previousLiters,
+      closingMeter: closingMeter,
+    );
   }
 
   Future<void> updateMetadata({

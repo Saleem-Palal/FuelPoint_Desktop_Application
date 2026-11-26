@@ -4,8 +4,9 @@ String javaMid(String text, int start1Based, int length) {
   return text.substring(start, start + length);
 }
 
+/// Integer register ÷ 100. The digit field is parsed as an int first.
 double javaMoney(String text, int start1Based, int length) {
-  return double.parse(javaMid(text, start1Based, length)) / 100.0;
+  return int.parse(javaMid(text, start1Based, length)) / 100.0;
 }
 
 String formatClock(String hhmmss) {

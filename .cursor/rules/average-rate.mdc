@@ -1,8 +1,6 @@
 ---
-description: Liters and average rate stay 13-place in storage; UI truncates to 2 decimals. Rupees are whole PKR.
-alwaysApply: true
+alwaysApply: false
 ---
-
 # Average rate, liters, and rupees
 
 Backend / SQLite / domain math must keep liters and WAC at **13 fractional digits**. Never `round`, `toStringAsFixed`, or format them before storing or using them in a later purchase. Truncate extra digits toward zero — do not round. Persist as TEXT via `fuelToText` / `truncateFuel` in `fuel_precision.dart`.

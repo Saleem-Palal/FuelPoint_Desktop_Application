@@ -13,8 +13,8 @@ class ReceiptFooterSettings {
 
   static const int maxCharsPerLine = 44;
   static const double minFontSize = 14;
-  static const double maxFontSize = 24;
-  static const double defaultFontSize = 13 * (456 / 272) * 0.95 * 1.04;
+  static const double maxFontSize = 28;
+  static const double defaultFontSize = 13 * (576 / 272) * 0.95 * 1.04;
   static const double minLineHeight = 1.4;
   static const double maxLineHeight = 2.0;
   static const double defaultLineHeight = 1.7;

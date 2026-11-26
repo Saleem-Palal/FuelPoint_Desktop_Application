@@ -127,8 +127,8 @@ class LedgerPdfExport {
             formatMeterReading(row.closingMeter),
             row.isTest
                 ? 'Test'
-                : row.isAccountPending
-                ? '${row.payment.ledgerPill} · PENDING'
+                : row.isPaymentPending
+                ? 'PENDING'
                 : (row.udhaarSettled
                       ? 'UDHAAR · SETTLED'
                       : row.payment.ledgerPill),

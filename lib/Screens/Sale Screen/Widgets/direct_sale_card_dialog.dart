@@ -90,7 +90,8 @@ class _DirectSaleCardDialogState extends ConsumerState<DirectSaleCardDialog> {
       timestamp: DateTime.now(),
       customerName: name.isEmpty ? 'Walk-in' : name,
       payment: PaymentMethod.cash,
-      cashierName: ref.read(shiftWorkspaceProvider).activeShift?.operatorName ??
+      cashierName:
+          ref.read(shiftWorkspaceProvider).activeShift?.operatorName ??
           'Operator',
       cashAmount: _amountPkr.toDouble(),
     );
@@ -137,7 +138,9 @@ class _DirectSaleCardDialogState extends ConsumerState<DirectSaleCardDialog> {
         ref.read(shiftWorkspaceProvider).activeShift?.isOpen == true;
     if (shouldEnforceStationGuards && !liveShift) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Start a LIVE shift to save a Direct sale')),
+        const SnackBar(
+          content: Text('Start a LIVE shift to save a Direct sale'),
+        ),
       );
       return;
     }
@@ -192,15 +195,18 @@ class _DirectSaleCardDialogState extends ConsumerState<DirectSaleCardDialog> {
     final DispensrTokens tokens = DispensrTokens.of(context);
     final int tokenNo = ref.watch(
       stationControllerProvider.select(
-        (StationState station) =>
-            tokenIdFor(
-              unitId: kDirectSaleUnitId,
-              sequence: station.sequences[kDirectSaleUnitId] ?? 0,
-            ),
+        (StationState station) => tokenIdFor(
+          unitId: kDirectSaleUnitId,
+          sequence: station.sequences[kDirectSaleUnitId] ?? 0,
+        ),
       ),
     );
-    final bool liveShift =
-        ref.watch(shiftWorkspaceProvider).activeShift?.isOpen == true;
+    final bool liveShift = ref.watch(
+      shiftWorkspaceProvider.select(
+        (ShiftWorkspaceState workspace) =>
+            workspace.activeShift?.isOpen == true,
+      ),
+    );
     final bool locked = shouldEnforceStationGuards && !liveShift;
 
     return AlertDialog(
@@ -240,91 +246,93 @@ class _DirectSaleCardDialogState extends ConsumerState<DirectSaleCardDialog> {
         width: 420,
         child: SingleChildScrollView(
           child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            SizedBox(
-              height: 168,
-              child: SegmentLcd.dispenser(
-                lines: <SegmentLcdLine>[
-                  SegmentLcdLine(
-                    label: 'AMOUNT',
-                    value: FuelFormatter.lcdDispenserAmount(
-                      _amountPkr.toDouble(),
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              SizedBox(
+                height: 168,
+                child: SegmentLcd.dispenser(
+                  lines: <SegmentLcdLine>[
+                    SegmentLcdLine(
+                      label: 'AMOUNT',
+                      value: FuelFormatter.lcdDispenserAmount(
+                        _amountPkr.toDouble(),
+                      ),
+                    ),
+                    SegmentLcdLine(
+                      label: 'LITERS',
+                      value: FuelFormatter.lcdVolume(_litersValue.toDouble()),
+                    ),
+                    SegmentLcdLine(
+                      label: 'RATE',
+                      value: FuelFormatter.lcdAverageRate(
+                        _rateValue.toDouble(),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              _DirectField(
+                tokens: tokens,
+                label: 'Customer name',
+                hint: 'Optional',
+                controller: _customer,
+                icon: Icons.person_outline,
+                textInputAction: TextInputAction.next,
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: _DirectField(
+                      tokens: tokens,
+                      label: 'Rate',
+                      hint: '0.00',
+                      controller: _rate,
+                      icon: Icons.sell_outlined,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      inputFormatters: <TextInputFormatter>[
+                        FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+                      ],
+                      textInputAction: TextInputAction.next,
                     ),
                   ),
-                  SegmentLcdLine(
-                    label: 'LITERS',
-                    value: FuelFormatter.lcdVolume(_litersValue.toDouble()),
-                  ),
-                  SegmentLcdLine(
-                    label: 'RATE',
-                    value: FuelFormatter.lcdAverageRate(_rateValue.toDouble()),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _DirectField(
+                      tokens: tokens,
+                      label: 'Liters',
+                      hint: '0.00',
+                      controller: _liters,
+                      icon: Icons.water_drop_outlined,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      inputFormatters: <TextInputFormatter>[
+                        FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
+                      ],
+                      textInputAction: TextInputAction.done,
+                      onSubmitted: (_) => unawaited(_save()),
+                    ),
                   ),
                 ],
               ),
-            ),
-            const SizedBox(height: 12),
-            _DirectField(
-              tokens: tokens,
-              label: 'Customer name',
-              hint: 'Optional',
-              controller: _customer,
-              icon: Icons.person_outline,
-              textInputAction: TextInputAction.next,
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: _DirectField(
-                    tokens: tokens,
-                    label: 'Rate',
-                    hint: '0.00',
-                    controller: _rate,
-                    icon: Icons.sell_outlined,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    inputFormatters: <TextInputFormatter>[
-                      FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
-                    ],
-                    textInputAction: TextInputAction.next,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _DirectField(
-                    tokens: tokens,
-                    label: 'Liters',
-                    hint: '0.00',
-                    controller: _liters,
-                    icon: Icons.water_drop_outlined,
-                    keyboardType: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    inputFormatters: <TextInputFormatter>[
-                      FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
-                    ],
-                    textInputAction: TextInputAction.done,
-                    onSubmitted: (_) => unawaited(_save()),
+              if (locked) ...<Widget>[
+                const SizedBox(height: 10),
+                Text(
+                  'Start a LIVE shift to save.',
+                  style: TextStyle(
+                    fontFamily: 'Roboto',
+                    fontSize: 12,
+                    color: tokens.warn,
                   ),
                 ),
               ],
-            ),
-            if (locked) ...<Widget>[
-              const SizedBox(height: 10),
-              Text(
-                'Start a LIVE shift to save.',
-                style: TextStyle(
-                  fontFamily: 'Roboto',
-                  fontSize: 12,
-                  color: tokens.warn,
-                ),
-              ),
             ],
-          ],
-        ),
+          ),
         ),
       ),
       actions: <Widget>[
@@ -333,7 +341,9 @@ class _DirectSaleCardDialogState extends ConsumerState<DirectSaleCardDialog> {
           child: const Text('Cancel'),
         ),
         TextButton.icon(
-          onPressed: _saving || _amountPkr <= 0 ? null : () => unawaited(_printDraft()),
+          onPressed: _saving || _amountPkr <= 0
+              ? null
+              : () => unawaited(_printDraft()),
           icon: const Icon(Icons.print_outlined, size: 18),
           label: const Text('Print'),
         ),

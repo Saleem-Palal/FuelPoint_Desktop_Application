@@ -26,6 +26,7 @@ import '../domain/dispenser_models.dart';
 import '../domain/dispenser_monitor_models.dart';
 import '../domain/esp_token_log.dart';
 import '../domain/fuel_precision.dart';
+import '../domain/live_telemetry_apply.dart';
 import '../domain/intercom_audio_settings.dart';
 import '../domain/money_format.dart';
 import '../domain/sale_fulfillment.dart';
@@ -54,6 +55,14 @@ final pendingAccountSalesProvider = FutureProvider<List<SaleTransaction>>((
 ) async {
   ref.watch(historyRevisionProvider);
   return ref.read(salesTransactionRepositoryProvider).pendingAccount();
+});
+
+/// Finished fills that still have no cash, udhaar, or account choice.
+final pendingPaymentSalesProvider = FutureProvider<List<SaleTransaction>>((
+  Ref ref,
+) async {
+  ref.watch(historyRevisionProvider);
+  return ref.read(salesTransactionRepositoryProvider).pendingPayment();
 });
 
 class MeterMismatchNotice {
@@ -141,6 +150,8 @@ class LiveUnitLcd {
       Object.hash(amountPkr, volumeLiters, rate, meterCount, status, offline);
 }
 
+/// Live LCD numbers for one unit. The values are the latest frame, with no
+/// extra wait, so Sale does not lag the dispenser.
 final liveUnitLcdProvider = Provider.family<LiveUnitLcd, int>((
   Ref ref,
   int unitId,
@@ -448,8 +459,13 @@ class StationController extends Notifier<StationState> {
   final Set<int> _suppressConfirmUntilReset = <int>{};
   final Map<int, double> _confirmedLiters = <int, double>{};
   final Map<int, double> _lastPumpingLiters = <int, double>{};
+  final Map<int, double> _cyclePeakLiters = <int, double>{};
+  final Map<int, double> _cyclePeakAmountPkr = <int, double>{};
+  final Map<int, ({double liters, double amountPkr})> _latchedCycleTotals =
+      <int, ({double liters, double amountPkr})>{};
   final Set<int> _autoSaving = <int>{};
   final Random _demoLitersRandom = Random();
+  int _salesRefreshGeneration = 0;
 
   PrinterQueue get printerQueue => _printer;
 
@@ -588,20 +604,21 @@ class StationController extends Notifier<StationState> {
   }
 
   Future<void> _refreshCommittedSales() async {
+    final int generation = ++_salesRefreshGeneration;
     try {
       final List<SaleTransaction> rows = await _salesDb.all(includeTest: true);
       final List<SaleTransaction> recent = await _salesDb.recent(
         limit: 20,
         includeTest: true,
       );
+      if (generation != _salesRefreshGeneration) {
+        return;
+      }
       ref.read(committedSalesProvider.notifier).state = rows;
       state = state.copyWith(recentTransactions: recent);
       _applyLastSales(rows);
     } catch (error, stack) {
       debugPrint('Could not load sales_transactions: $error\n$stack');
-      ref.read(committedSalesProvider.notifier).state =
-          const <SaleTransaction>[];
-      state = state.copyWith(recentTransactions: const <SaleTransaction>[]);
     }
   }
 
@@ -747,6 +764,118 @@ class StationController extends Notifier<StationState> {
     });
   }
 
+  /// Clears per-cycle peak and latch maps when a sale ends or is aborted.
+  void _resetCycleTelemetry(int unitId) {
+    _cyclePeakLiters.remove(unitId);
+    _cyclePeakAmountPkr.remove(unitId);
+    _latchedCycleTotals.remove(unitId);
+  }
+
+  /// Records the highest liters and rupees seen while fuel is moving this cycle.
+  void _bumpCyclePeaks(int unitId, double liters, double amountPkr) {
+    _cyclePeakLiters[unitId] = bumpCyclePeakLiters(
+      _cyclePeakLiters[unitId],
+      liters,
+    );
+    _cyclePeakAmountPkr[unitId] = bumpCyclePeakAmount(
+      _cyclePeakAmountPkr[unitId],
+      amountPkr,
+    );
+  }
+
+  /// Freezes liters and amount for Confirm, SQLite, and receipts after hang-up.
+  ///
+  /// The settled idle frame is stored as sent. Older pumping peaks do not
+  /// replace it.
+  ({double liters, double amountPkr}) _latchCycleTotals({
+    required int unitId,
+    required double packetLiters,
+    required double packetAmountPkr,
+    required double previousLiters,
+    required double previousAmountPkr,
+    required double rate,
+    required bool firstLatch,
+    bool preferPacket = false,
+  }) {
+    if (preferPacket) {
+      final ({double liters, double amountPkr}) settled = (
+        liters: packetLiters,
+        amountPkr: packetAmountPkr,
+      );
+      _latchedCycleTotals[unitId] = settled;
+      _cyclePeakLiters[unitId] = packetLiters;
+      _cyclePeakAmountPkr[unitId] = packetAmountPkr;
+      _lastPumpingLiters[unitId] = packetLiters;
+      debugPrint(
+        '[Telemetry] unit=$unitId settled '
+        '${packetLiters.toStringAsFixed(2)}L / '
+        '${packetAmountPkr.toStringAsFixed(2)} PKR',
+      );
+      return settled;
+    }
+    final ({double liters, double amountPkr}) latched =
+        latchDispenserCycleTotals(
+          peakLiters: _cyclePeakLiters[unitId],
+          peakAmountPkr: _cyclePeakAmountPkr[unitId],
+          lastPumpingLiters: _lastPumpingLiters[unitId],
+          packetLiters: packetLiters,
+          packetAmountPkr: packetAmountPkr,
+          previousLiters: previousLiters,
+          previousAmountPkr: previousAmountPkr,
+          rate: rate,
+        );
+    final ({double liters, double amountPkr})? prior =
+        _latchedCycleTotals[unitId];
+    _latchedCycleTotals[unitId] = latched;
+    if (firstLatch ||
+        prior == null ||
+        (latched.liters - prior.liters).abs() >
+            DispenserUnit.zeroVolumeEpsilon ||
+        (latched.amountPkr - prior.amountPkr).abs() >
+            DispenserUnit.zeroVolumeEpsilon) {
+      debugPrint(
+        '[Telemetry Latch] unit=$unitId locked '
+        '${latched.liters}L / ${latched.amountPkr} PKR '
+        '(packet ${packetLiters}L / ${packetAmountPkr} PKR, '
+        'peak ${_cyclePeakLiters[unitId]}L)',
+      );
+    } else if (packetLiters + DispenserUnit.zeroVolumeEpsilon <
+            latched.liters ||
+        packetAmountPkr + DispenserUnit.zeroVolumeEpsilon < latched.amountPkr) {
+      debugPrint(
+        '[Telemetry Latch] unit=$unitId ignored trailing '
+        '${packetLiters}L / ${packetAmountPkr} PKR '
+        '(latched ${latched.liters}L / ${latched.amountPkr} PKR)',
+      );
+    }
+    return latched;
+  }
+
+  /// Returns latched totals if the cycle already completed; otherwise computes them.
+  ({double liters, double amountPkr}) _resolvedCycleTotals({
+    required DispenserUnit unit,
+    required double packetLiters,
+    required double packetAmountPkr,
+    required bool latchNow,
+    bool preferPacket = false,
+  }) {
+    final ({double liters, double amountPkr})? frozen =
+        _latchedCycleTotals[unit.unitId];
+    if (frozen != null && !latchNow && !preferPacket) {
+      return frozen;
+    }
+    return _latchCycleTotals(
+      unitId: unit.unitId,
+      packetLiters: packetLiters,
+      packetAmountPkr: packetAmountPkr,
+      previousLiters: unit.volumeLiters,
+      previousAmountPkr: unit.amountPkr,
+      rate: unit.rate,
+      firstLatch: latchNow && frozen == null,
+      preferPacket: preferPacket,
+    );
+  }
+
   /// Recalculated WAC from Purchase. Does not overwrite per-unit programmed rates.
   void setDieselAverageRate(double rate) {
     if (state.dieselAverageRate == rate) {
@@ -755,8 +884,81 @@ class StationController extends Notifier<StationState> {
     state = state.copyWith(dieselAverageRate: rate);
   }
 
+  /// Applies one live reading to the unit the attendant is watching.
+  ///
+  /// The LCD takes this frame's liters, rupees, and status immediately.
+  /// When pumping goes idle with fuel on the meter, Confirm is armed on
+  /// that same frame. A slightly lower reading is still the same fill
+  /// waiting for Confirm. Only a nozzle that has gone back to zero starts
+  /// another fill, and readings that arrive while Confirm is saving are
+  /// left alone.
   void _onTelemetry(DispenserTelemetry packet) {
     final DispenserUnit previous = state.unit(packet.unitId);
+    final bool presetFrame =
+        packet.status == DispenserRunState.rupeesPreset ||
+        packet.status == DispenserRunState.litersPreset;
+    final double sampleRate =
+        packet.rate.abs() >= DispenserUnit.zeroVolumeEpsilon
+        ? packet.rate
+        : previous.rate;
+    final bool trustSample =
+        !presetFrame &&
+        saleLitersMatchAmount(
+          liters: packet.volumeLiters,
+          amountPkr: packet.amountPkr,
+          rate: sampleRate,
+        );
+    final bool filling =
+        previous.isDispensing ||
+        previous.isCycleComplete ||
+        (_cyclePeakLiters[packet.unitId] ?? 0).abs() >=
+            DispenserUnit.zeroVolumeEpsilon;
+    if (!packet.statusKnown) {
+      if (trustSample) {
+        _bumpCyclePeaks(packet.unitId, packet.volumeLiters, packet.amountPkr);
+      }
+      double volumeLiters = trustSample
+          ? packet.volumeLiters
+          : previous.volumeLiters;
+      double amountPkr = trustSample ? packet.amountPkr : previous.amountPkr;
+      final bool holdLcd =
+          !previous.isDispensing &&
+          (_pendingConfirmUnits.contains(packet.unitId) ||
+              previous.isCycleComplete);
+      if (holdLcd) {
+        final ({double liters, double amountPkr}) latched =
+            _resolvedCycleTotals(
+              unit: previous,
+              packetLiters: packet.volumeLiters,
+              packetAmountPkr: packet.amountPkr,
+              latchNow: false,
+            );
+        volumeLiters = latched.liters;
+        amountPkr = latched.amountPkr;
+      }
+      _patchUnit(
+        packet.unitId,
+        previous.copyWith(
+          amountPkr: amountPkr,
+          volumeLiters: volumeLiters,
+          rate: packet.rate,
+          meterCount: packet.meterCount,
+          lastPacketAt: DateTime.now(),
+          lastEspTxId: packet.txId.trim().isNotEmpty
+              ? packet.txId.trim()
+              : previous.lastEspTxId,
+        ),
+      );
+      if (!state.endpoint(packet.unitId).connected) {
+        _onSocketConnected(packet.unitId);
+      }
+      ref.read(dispenserMonitorProvider.notifier).ingestTelemetryExtras(packet);
+      return;
+    }
+    if (_confirmInFlight.contains(packet.unitId)) {
+      ref.read(dispenserMonitorProvider.notifier).ingestTelemetryExtras(packet);
+      return;
+    }
     final String cmd = packet.cmd.toUpperCase();
     DispenserRunState nextStatus = packet.status;
     final bool saleCompleteCmd = cmd == 'SALE_COMPLETE';
@@ -765,24 +967,49 @@ class StationController extends Notifier<StationState> {
         confirmedLiters != null &&
         (packet.volumeLiters - confirmedLiters).abs() <
             DispenserUnit.zeroVolumeEpsilon;
-    // A fresh SALE_COMPLETE is a new ticket. Drop the post-Confirm suppress
-    // so the unit waits again. Replays of the just-confirmed liters stay suppressed.
-    if (saleCompleteCmd && !replayOfConfirmed) {
-      _suppressConfirmUntilReset.remove(packet.unitId);
-    }
 
     final bool waitingForConfirm = _pendingConfirmUnits.contains(packet.unitId);
+    // A trailing 29.7 after a 30 L fill is the same ticket. Forgetting the
+    // saved sale here made every later Confirm miss the row and leave the
+    // keypad locked. A new fill starts only when the nozzle is back at zero.
+    final bool newFillWhileWaiting =
+        waitingForConfirm &&
+        previous.pendingSavedToken != 0 &&
+        packet.status == DispenserRunState.dispensing &&
+        packet.volumeLiters.abs() < DispenserUnit.zeroVolumeEpsilon;
+    final double heldLiters =
+        _lastPumpingLiters[packet.unitId] ?? previous.volumeLiters;
+    final bool litersClimbing =
+        trustSample &&
+        packet.status == DispenserRunState.dispensing &&
+        packet.volumeLiters > heldLiters + DispenserUnit.zeroVolumeEpsilon;
     if (packet.status == DispenserRunState.dispensing) {
-      if (waitingForConfirm) {
-        // Keep the Confirm hold. A pumping frame before Confirm must not
-        // clear the ticket or unlock the sheet.
+      if (waitingForConfirm && !newFillWhileWaiting && !litersClimbing) {
+        // Same ticket is still waiting for Confirm. Ignore LCD noise.
         nextStatus = DispenserRunState.cycleComplete;
+      } else if (!trustSample) {
+        // 770 L beside the rupees for 750 L is not fuel poured.
+        nextStatus = previous.isCycleComplete
+            ? DispenserRunState.cycleComplete
+            : DispenserRunState.dispensing;
       } else {
-        _lastPumpingLiters[packet.unitId] = packet.volumeLiters;
+        if (newFillWhileWaiting ||
+            (!waitingForConfirm &&
+                !previous.isDispensing &&
+                !previous.isCycleComplete)) {
+          _resetCycleTelemetry(packet.unitId);
+        }
+        _bumpCyclePeaks(packet.unitId, packet.volumeLiters, packet.amountPkr);
+        _lastPumpingLiters[packet.unitId] =
+            _cyclePeakLiters[packet.unitId] ?? packet.volumeLiters;
         _pendingConfirmUnits.remove(packet.unitId);
         _suppressConfirmUntilReset.remove(packet.unitId);
         _confirmedLiters.remove(packet.unitId);
       }
+    } else if (presetFrame && filling) {
+      nextStatus = previous.isDispensing
+          ? DispenserRunState.dispensing
+          : previous.status;
     }
 
     final double? pumped = _lastPumpingLiters[packet.unitId];
@@ -793,22 +1020,32 @@ class StationController extends Notifier<StationState> {
         packet.status == DispenserRunState.idle &&
         hadPump &&
         !previous.isCycleComplete;
+    final IncomingTelemetryView live = applyIncomingTelemetry(
+      previousStatus: previous.status,
+      hadPump: hadPump,
+      replayOfConfirmed: replayOfConfirmed,
+      packetStatus: packet.status,
+      statusKnown: packet.statusKnown,
+      packetLiters: packet.volumeLiters,
+      packetAmountPkr: packet.amountPkr,
+      cmd: packet.cmd,
+    );
+    if (live.settleSale) {
+      _suppressConfirmUntilReset.remove(packet.unitId);
+    }
     final bool suppressConfirm = _suppressConfirmUntilReset.contains(
       packet.unitId,
     );
 
     final bool nullHangup =
         packet.isNoSaleCmd ||
-        ((dispensingToIdle || saleCompleteCmd) &&
-            isNullHangupCycle(
-              lastPumpingLiters: _lastPumpingLiters[packet.unitId],
-              packetLiters: packet.volumeLiters,
-            ));
+        (live.zeroHangup && !previous.isCycleComplete);
     if (nullHangup &&
         !previous.isCycleComplete &&
         !_pendingConfirmUnits.contains(packet.unitId)) {
       _pendingConfirmUnits.remove(packet.unitId);
       _lastPumpingLiters.remove(packet.unitId);
+      _resetCycleTelemetry(packet.unitId);
       unawaited(
         _handleZeroVolumeAbort(packet, showNotice: previous.isDispensing),
       );
@@ -816,7 +1053,8 @@ class StationController extends Notifier<StationState> {
       return;
     }
 
-    if (!suppressConfirm && (dispensingToIdle || saleCompleteCmd)) {
+    final bool hangupNeedsLock = live.settleSale && !suppressConfirm;
+    if (hangupNeedsLock) {
       _pendingConfirmUnits.add(packet.unitId);
       nextStatus = DispenserRunState.cycleComplete;
     } else if (_pendingConfirmUnits.contains(packet.unitId) &&
@@ -830,19 +1068,56 @@ class StationController extends Notifier<StationState> {
 
     final bool holdComplete =
         nextStatus == DispenserRunState.cycleComplete && !suppressConfirm;
+    final bool activePump =
+        packet.status == DispenserRunState.dispensing &&
+        (!waitingForConfirm || newFillWhileWaiting || litersClimbing);
+    final bool retainLatch =
+        !suppressConfirm &&
+        !activePump &&
+        (holdComplete ||
+            _pendingConfirmUnits.contains(packet.unitId) ||
+            previous.isCycleComplete);
+    final bool showPreset = presetFrame && !filling;
+    final bool liveFrame =
+        !replayOfConfirmed &&
+        (packet.status == DispenserRunState.dispensing ||
+            live.settleSale ||
+            saleCompleteCmd ||
+            showPreset);
     double amountPkr = packet.amountPkr;
     double volumeLiters = packet.volumeLiters;
-    // Idle LCD frames after hang-up often show 0 L. Keep the sale totals so
-    // Confirm stays enabled until the operator presses it.
-    if (holdComplete &&
-        (volumeLiters.abs() < DispenserUnit.zeroVolumeEpsilon ||
-            amountPkr.abs() < DispenserUnit.zeroVolumeEpsilon)) {
-      if (previous.volumeLiters.abs() >= DispenserUnit.zeroVolumeEpsilon) {
-        volumeLiters = previous.volumeLiters;
+    // After Confirm the finished frame stays until a new dispense replaces it.
+    final bool holdFinishedFrame = replayOfConfirmed || suppressConfirm;
+    if (holdFinishedFrame) {
+      amountPkr = previous.amountPkr;
+      volumeLiters = previous.volumeLiters;
+    } else if (!trustSample && !liveFrame) {
+      amountPkr = previous.amountPkr;
+      volumeLiters = previous.volumeLiters;
+    }
+    if (retainLatch) {
+      final ({double liters, double amountPkr}) latched = _resolvedCycleTotals(
+        unit: previous,
+        packetLiters: packet.volumeLiters,
+        packetAmountPkr: packet.amountPkr,
+        latchNow: holdComplete,
+        preferPacket: live.settleSale,
+      );
+      if (latched.liters.abs() >= DispenserUnit.zeroVolumeEpsilon) {
+        volumeLiters = latched.liters;
+        amountPkr = latched.amountPkr;
       }
-      if (previous.amountPkr.abs() >= DispenserUnit.zeroVolumeEpsilon) {
-        amountPkr = previous.amountPkr;
-      }
+    }
+    if (previous.status != nextStatus ||
+        (previous.volumeLiters - volumeLiters).abs() >
+            DispenserUnit.zeroVolumeEpsilon ||
+        (previous.amountPkr - amountPkr).abs() > 0.5) {
+      debugPrint(
+        '[Telemetry] unit=${packet.unitId} '
+        '${previous.status.name} -> ${nextStatus.name} '
+        '${volumeLiters.toStringAsFixed(2)}L '
+        '${amountPkr.toStringAsFixed(2)} PKR',
+      );
     }
 
     if (nextStatus == DispenserRunState.dispensing) {
@@ -851,8 +1126,11 @@ class StationController extends Notifier<StationState> {
     }
 
     double? cycleOpening = previous.cycleOpeningMeter;
+    if (newFillWhileWaiting) {
+      cycleOpening = previous.meterCount;
+    }
     if (packet.status == DispenserRunState.dispensing &&
-        !waitingForConfirm &&
+        (!waitingForConfirm || newFillWhileWaiting) &&
         cycleOpening == null) {
       if (!previous.isDispensing ||
           previous.volumeLiters.abs() < DispenserUnit.zeroVolumeEpsilon) {
@@ -874,8 +1152,8 @@ class StationController extends Notifier<StationState> {
         status: nextStatus,
         amountPkr: amountPkr,
         volumeLiters: volumeLiters,
-        rate: packet.rate,
-        meterCount: packet.meterCount,
+        rate: holdFinishedFrame ? previous.rate : packet.rate,
+        meterCount: holdFinishedFrame ? previous.meterCount : packet.meterCount,
         keypadLocked: pendingConfirm
             ? true
             : (_monitorUnlockTimers.containsKey(packet.unitId)
@@ -889,8 +1167,19 @@ class StationController extends Notifier<StationState> {
         testCycle: latchTest,
       ),
     );
-    if (nextStatus == DispenserRunState.cycleComplete && !latchTest) {
+    if (newFillWhileWaiting) {
+      _patchUnit(
+        packet.unitId,
+        state.unit(packet.unitId).copyWith(pendingSavedToken: 0),
+      );
+    }
+    if (holdComplete && !latchTest) {
       unawaited(_autoInsertCashOnComplete(packet.unitId));
+    }
+    // Hang-up must lock GPIO 4 until Confirm. UI `keypadLocked` is not enough.
+    if (_pendingConfirmUnits.contains(packet.unitId) &&
+        (hangupNeedsLock || !packet.keypadLocked)) {
+      unawaited(setKeypadLock(unitId: packet.unitId, lock: true));
     }
     if (!state.endpoint(packet.unitId).connected) {
       _onSocketConnected(packet.unitId);
@@ -1083,9 +1372,13 @@ class StationController extends Notifier<StationState> {
     ref.read(espRecoverOffersProvider.notifier).state = next;
   }
 
+  /// Points the unit back at the sale already written for this fill.
+  ///
+  /// Confirm uses that link to finish the ticket and unlock the nozzle
+  /// instead of trying to write the same fill a second time.
   void _bindPendingSavedSale(int unitId, SaleTransaction saved) {
     final DispenserUnit latest = state.unit(unitId);
-    if (!latest.isCycleComplete || latest.pendingSavedToken != 0) {
+    if (latest.pendingSavedToken != 0) {
       return;
     }
     _patchUnit(
@@ -1330,13 +1623,140 @@ class StationController extends Notifier<StationState> {
     state = state.copyWith(sequences: sequences);
   }
 
+  ({double liters, double amount})? _cycleSaleTotals(DispenserUnit unit) {
+    final ({double liters, double amountPkr})? latched =
+        _latchedCycleTotals[unit.unitId];
+    final double liters =
+        latched?.liters ??
+        latchDispenserCycleTotals(
+          peakLiters: _cyclePeakLiters[unit.unitId],
+          peakAmountPkr: _cyclePeakAmountPkr[unit.unitId],
+          lastPumpingLiters: _lastPumpingLiters[unit.unitId],
+          packetLiters: unit.volumeLiters,
+          packetAmountPkr: unit.amountPkr,
+          previousLiters: unit.volumeLiters,
+          previousAmountPkr: unit.amountPkr,
+          rate: unit.rate,
+        ).liters;
+    if (liters.abs() < DispenserUnit.zeroVolumeEpsilon) {
+      return null;
+    }
+    final double amount =
+        latched?.amountPkr ??
+        (unit.amountPkr.abs() >= DispenserUnit.zeroVolumeEpsilon
+            ? unit.amountPkr
+            : liters * unit.rate);
+    if (amount.abs() < DispenserUnit.zeroVolumeEpsilon) {
+      return null;
+    }
+    return (liters: liters, amount: amount);
+  }
+
+  bool _sameCycleSale(SaleTransaction saved, double liters, double amount) {
+    return (saved.volumeLiters - liters).abs() < 0.01 &&
+        (roundRupees(saved.amountPkr) - roundRupees(amount)).abs() <= 1;
+  }
+
+  Future<SaleTransaction?> _reviseOpenCashFill({
+    required int unitId,
+    required SaleTransaction existing,
+    required double liters,
+    required double amount,
+    required double closingMeter,
+  }) async {
+    final bool revised = await _salesDb.reviseOpenCashFill(
+      tokenNo: existing.tokenNo,
+      volumeLiters: liters,
+      amountPkr: amount,
+      previousLiters: existing.volumeLiters,
+      closingMeter: closingMeter,
+    );
+    if (!revised) {
+      return existing;
+    }
+    final SaleTransaction? updated = await _salesDb.byToken(existing.tokenNo);
+    if (updated == null) {
+      return existing;
+    }
+    _recordOpenShiftSale(updated);
+    await _refreshCommittedSales();
+    bumpHistoryRevision(ref.read(historyRevisionProvider.notifier));
+    final DispenserUnit latest = state.unit(unitId);
+    _patchUnit(
+      unitId,
+      latest.copyWith(
+        pendingSavedToken: updated.tokenNo,
+        amountPkr: updated.amountPkr,
+        volumeLiters: updated.volumeLiters,
+        lastRupees: formatDispenserPkr(updated.amountPkr),
+        lastLiters: formatLiters(updated.volumeLiters),
+      ),
+    );
+    return updated;
+  }
+
+  /// Writes the finished fill once as cash, or returns the row already stored.
+  ///
+  /// The sale stays cash until the operator presses Confirm or Pending.
+  /// A second hang-up frame must not mint another token.
   Future<SaleTransaction?> _insertCashCompletedSale(int unitId) async {
     DispenserUnit unit = state.unit(unitId);
     if (unit.isTestRun) {
       return null;
     }
+    final ({double liters, double amount})? totals = _cycleSaleTotals(unit);
+    if (totals == null) {
+      if (unit.pendingSavedToken != 0) {
+        final SaleTransaction? pending = await _salesDb.byToken(
+          unit.pendingSavedToken,
+        );
+        if (pending != null) {
+          return pending;
+        }
+      }
+      final String knownTxId = unit.lastEspTxId.trim();
+      if (knownTxId.isNotEmpty) {
+        return _salesDb.byEspTxId(knownTxId);
+      }
+      return null;
+    }
+    final String espTxId = unit.lastEspTxId.trim();
+    SaleTransaction? existing;
     if (unit.pendingSavedToken != 0) {
-      return _salesDb.byToken(unit.pendingSavedToken);
+      existing = await _salesDb.byToken(unit.pendingSavedToken);
+    }
+    if (existing == null && espTxId.isNotEmpty) {
+      existing = await _salesDb.byEspTxId(espTxId);
+    }
+    if (existing != null &&
+        _sameCycleSale(existing, totals.liters, totals.amount)) {
+      _bindPendingSavedSale(unitId, existing);
+      return existing;
+    }
+    final bool unpaidHangup =
+        existing != null &&
+        (existing.payment == PaymentMethod.cash ||
+            existing.payment == PaymentMethod.pending);
+    if (existing != null &&
+        !existing.isTest &&
+        !existing.edited &&
+        unpaidHangup &&
+        totals.liters >
+            existing.volumeLiters + DispenserUnit.zeroVolumeEpsilon) {
+      final SaleTransaction? revised = await _reviseOpenCashFill(
+        unitId: unitId,
+        existing: existing,
+        liters: totals.liters,
+        amount: totals.amount,
+        closingMeter: unit.meterCount,
+      );
+      if (revised != null) {
+        return revised;
+      }
+    }
+    if (existing != null) {
+      _bindPendingSavedSale(unitId, existing);
+      return existing;
     }
     final ShiftWorkspaceState workspace = ref.read(shiftWorkspaceProvider);
     final OperatorShiftRecord? activeShift = workspace.activeShift;
@@ -1345,7 +1765,13 @@ class StationController extends Notifier<StationState> {
       debugPrint('Cash auto-save blocked: no LIVE shift');
       return null;
     }
-    unit = state.unit(unitId);
+    unit = state
+        .unit(unitId)
+        .copyWith(
+          amountPkr: totals.amount,
+          volumeLiters: totals.liters,
+          status: DispenserRunState.cycleComplete,
+        );
     final HelperProfile? assigned = helperOnUnit(workspace.helpers, unitId);
     final int tokenNo = await _allocateUnusedToken(unitId);
     if (state.unit(unitId).isTestRun) {
@@ -1359,7 +1785,7 @@ class StationController extends Notifier<StationState> {
       payment: PaymentMethod.cash,
       cashierName: activeShift?.operatorName ?? 'Operator',
       tokenNo: tokenNo,
-    ).copyWith(shiftId: activeShift?.shiftId ?? '', espTxId: '');
+    ).copyWith(shiftId: activeShift?.shiftId ?? '', espTxId: espTxId);
     await _salesDb.insertCommittedSale(
       txn: txn,
       operatorId: SalesTransactionRepository.operatorIdFor(activeShift),
@@ -1376,6 +1802,9 @@ class StationController extends Notifier<StationState> {
       creditShiftId: activeShift?.shiftId,
     );
     SaleTransaction? saved = await _salesDb.byToken(txn.tokenNo);
+    if (saved == null && espTxId.isNotEmpty) {
+      saved = await _salesDb.byEspTxId(espTxId);
+    }
     if (saved == null) {
       return null;
     }
@@ -1385,6 +1814,8 @@ class StationController extends Notifier<StationState> {
       unitId,
       latest.copyWith(
         pendingSavedToken: saved.tokenNo,
+        amountPkr: saved.amountPkr,
+        volumeLiters: saved.volumeLiters,
         lastRupees: formatDispenserPkr(saved.amountPkr),
         lastLiters: formatLiters(saved.volumeLiters),
         lastTime: formatClock(saved.timestamp),
@@ -1394,14 +1825,11 @@ class StationController extends Notifier<StationState> {
         lastPayment: saved.payment,
       ),
     );
+    _recordOpenShiftSale(saved);
     await _refreshCommittedSales();
     bumpHistoryRevision(ref.read(historyRevisionProvider.notifier));
     unawaited(ref.read(lowStockAlertProvider.notifier).sync());
     unawaited(_sockets.ackToken(unitId: unitId, token: saved.tokenNo));
-    final int espToken = int.tryParse(latest.lastEspTxId.trim()) ?? 0;
-    if (espToken > 0 && espToken != saved.tokenNo) {
-      unawaited(_sockets.ackToken(unitId: unitId, token: espToken));
-    }
     _publishMeterMismatch(saved);
     return saved;
   }
@@ -1520,9 +1948,10 @@ class StationController extends Notifier<StationState> {
     }
     try {
       final DispenserUnit unit = state.unit(unitId);
-      if (unit.isTestRun ||
-          !unit.isCycleComplete ||
-          unit.pendingSavedToken != 0) {
+      if (unit.isTestRun || !unit.isCycleComplete) {
+        return;
+      }
+      if (_cycleSaleTotals(unit) == null) {
         return;
       }
       await _insertCashCompletedSale(unitId);
@@ -1531,6 +1960,48 @@ class StationController extends Notifier<StationState> {
     } finally {
       _autoSaving.remove(unitId);
     }
+  }
+
+  void _recordOpenShiftSale(SaleTransaction txn) {
+    final ShiftWorkspaceState workspace = ref.read(shiftWorkspaceProvider);
+    final OperatorShiftRecord? activeShift = workspace.activeShift;
+    final HelperProfile? assigned = helperOnUnit(workspace.helpers, txn.unitId);
+    if (assigned == null && activeShift == null) {
+      return;
+    }
+    ref
+        .read(shiftWorkspaceProvider.notifier)
+        .recordSale(
+          HelperSaleRecord(
+            tokenNo: txn.tokenNo,
+            timestamp: txn.timestamp,
+            helperId: assigned?.id ?? '',
+            helperName: assigned?.name ?? '',
+            unitId: txn.unitId,
+            fuelType: txn.fuelType,
+            volumeLiters: txn.volumeLiters,
+            rate: txn.rate,
+            amountPkr: txn.amountPkr,
+            payment: txn.payment,
+            operatorId: activeShift?.operatorId ?? '',
+            shiftId: activeShift?.shiftId ?? '',
+            cashierName: activeShift?.operatorName ?? txn.cashierName,
+            cashAmount: txn.cashAmount,
+            accountAmount: txn.accountAmount,
+            pendingAccountAmount: txn.pendingAccountAmount,
+            openingMeter: txn.openingMeter,
+            closingMeter: txn.closingMeter,
+            customerName: txn.customerName,
+            vehicleNo: txn.vehicleNo,
+            operatorStaffId: activeShift?.operatorId ?? '',
+            helperStaffId: assigned?.id ?? '',
+            actions: txn.notes,
+            espTxId: txn.espTxId,
+            edited: txn.edited,
+            isTest: txn.isTest,
+            drumQty: txn.drumQty,
+          ),
+        );
   }
 
   /// Live preview from the unit card. Does not change payment in SQLite.
@@ -1650,6 +2121,7 @@ class StationController extends Notifier<StationState> {
     );
   }
 
+  /// Saves a test fill and leaves its liters and rupees on the LCD.
   Future<SaleTransaction?> _confirmTestMeterCycle(
     int unitId, {
     String vehicleNo = '',
@@ -1800,8 +2272,6 @@ class StationController extends Notifier<StationState> {
         unitId,
         unit.copyWith(
           status: DispenserRunState.idle,
-          amountPkr: 0,
-          volumeLiters: 0,
           keypadLocked: false,
           lastEspTxId: '',
           pendingSavedToken: 0,
@@ -1828,6 +2298,12 @@ class StationController extends Notifier<StationState> {
     }
   }
 
+  /// Saves the finished fill and frees the nozzle for the next customer.
+  ///
+  /// Confirm runs as soon as pumping has gone idle and the form is valid.
+  /// The finished liters and rupees stay on the LCD until the next dispense.
+  /// If that fill is already in the book, Confirm finishes the same row
+  /// and unlocks the unit.
   Future<SaleTransaction?> confirmAndClearUnit({
     required int unitId,
     required String customerName,
@@ -1842,11 +2318,22 @@ class StationController extends Notifier<StationState> {
       return null;
     }
     DispenserUnit unit = state.unit(unitId);
-    if (!unit.canConfirmPayment) {
+    final bool hangupReady =
+        unit.canConfirmPayment ||
+        (_pendingConfirmUnits.contains(unitId) && !unit.isZeroVolume);
+    if (!hangupReady) {
+      debugPrint('[Confirm] unit=$unitId still pumping or empty');
       return null;
     }
+    debugPrint(
+      '[Confirm] unit=$unitId finalizing '
+      '${unit.volumeLiters.toStringAsFixed(2)}L',
+    );
     final String persistVehicle = persistVehicleNo(vehicleNo);
     if (!unit.isTestRun && persistVehicle.isEmpty) {
+      return null;
+    }
+    if (!unit.isTestRun && payment == PaymentMethod.pending) {
       return null;
     }
     const int persistDrums = 0;
@@ -1887,13 +2374,17 @@ class StationController extends Notifier<StationState> {
       final OperatorShiftRecord? activeShift = workspace.activeShift;
       if (shouldEnforceStationGuards &&
           (activeShift == null || !activeShift.isOpen)) {
-        debugPrint('Sale blocked: no LIVE shift');
+        debugPrint('[Confirm] unit=$unitId needs an open shift');
         _syncBuzzer();
         return null;
       }
       _pendingConfirmUnits.remove(unitId);
       _suppressConfirmUntilReset.add(unitId);
       _confirmedLiters[unitId] = unit.volumeLiters;
+      while (_autoSaving.contains(unitId)) {
+        await Future<void>.delayed(const Duration(milliseconds: 16));
+      }
+      unit = state.unit(unitId);
       SaleTransaction? txn;
       if (unit.pendingSavedToken != 0) {
         txn = await _salesDb.byToken(unit.pendingSavedToken);
@@ -1988,14 +2479,17 @@ class StationController extends Notifier<StationState> {
       }
       unawaited(_sockets.confirmUnit(unitId, token: txn.tokenNo));
       unawaited(_sockets.ackToken(unitId: unitId, token: txn.tokenNo));
+      debugPrint('[Confirm] unit=$unitId keypad unlocked token=${txn.tokenNo}');
       _lastPumpingLiters.remove(unitId);
+      _resetCycleTelemetry(unitId);
       final double closingMeter = txn.closingMeter;
       _patchUnit(
         unitId,
         unit.copyWith(
           status: DispenserRunState.idle,
-          amountPkr: 0,
-          volumeLiters: 0,
+          amountPkr: txn.amountPkr,
+          volumeLiters: txn.volumeLiters,
+          rate: txn.rate,
           keypadLocked: false,
           lastEspTxId: '',
           pendingSavedToken: 0,
@@ -2035,6 +2529,250 @@ class StationController extends Notifier<StationState> {
     }
   }
 
+  /// Frees the nozzle and leaves this fill unpaid.
+  ///
+  /// The customer has not chosen cash, account, or udhaar. The ticket stays
+  /// in the book so the operator can set the payment later, and the next
+  /// car can fuel on this pump.
+  Future<SaleTransaction?> parkPendingSale({required int unitId}) async {
+    if (_confirmInFlight.contains(unitId)) {
+      return null;
+    }
+    DispenserUnit unit = state.unit(unitId);
+    if (unit.isTestRun || !unit.canConfirmPayment) {
+      return null;
+    }
+    _confirmInFlight.add(unitId);
+    _buzzer.stop();
+    try {
+      final ShiftWorkspaceState workspace = ref.read(shiftWorkspaceProvider);
+      final OperatorShiftRecord? activeShift = workspace.activeShift;
+      if (shouldEnforceStationGuards &&
+          (activeShift == null || !activeShift.isOpen)) {
+        debugPrint('[Pending] unit=$unitId needs an open shift');
+        _syncBuzzer();
+        return null;
+      }
+      _pendingConfirmUnits.remove(unitId);
+      _suppressConfirmUntilReset.add(unitId);
+      _confirmedLiters[unitId] = unit.volumeLiters;
+      while (_autoSaving.contains(unitId)) {
+        await Future<void>.delayed(const Duration(milliseconds: 16));
+      }
+      unit = state.unit(unitId);
+      SaleTransaction? txn;
+      if (unit.pendingSavedToken != 0) {
+        txn = await _salesDb.byToken(unit.pendingSavedToken);
+      }
+      txn ??= await _insertCashCompletedSale(unitId);
+      if (txn == null) {
+        _pendingConfirmUnits.add(unitId);
+        _suppressConfirmUntilReset.remove(unitId);
+        _confirmedLiters.remove(unitId);
+        _syncBuzzer();
+        return null;
+      }
+      if (!txn.isPaymentPending) {
+        await _salesDb.applyConfirmTender(
+          txn: txn,
+          payment: PaymentMethod.pending,
+          customerName: '',
+          vehicleNo: txn.vehicleNo,
+          cashAmount: 0,
+          accountAmount: 0,
+          pendingAccountAmount: 0,
+          saleType: txn.saleType,
+        );
+        txn =
+            (await _salesDb.byToken(txn.tokenNo)) ??
+            txn.copyWith(
+              payment: PaymentMethod.pending,
+              cashAmount: 0,
+              accountAmount: 0,
+              pendingAccountAmount: 0,
+            );
+        _recordOpenShiftSale(txn);
+      }
+      _releaseHeldFill(unitId: unitId, txn: txn);
+      await _refreshCommittedSales();
+      bumpHistoryRevision(ref.read(historyRevisionProvider.notifier));
+      return txn;
+    } catch (error, stack) {
+      debugPrint('Pending park failed: $error\n$stack');
+      _pendingConfirmUnits.add(unitId);
+      _suppressConfirmUntilReset.remove(unitId);
+      _confirmedLiters.remove(unitId);
+      _syncBuzzer();
+      return null;
+    } finally {
+      _confirmInFlight.remove(unitId);
+    }
+  }
+
+  /// Writes cash, udhaar, or account onto a fill that was left unpaid.
+  ///
+  /// The pump may already be fueling the next car, so the live nozzle is
+  /// touched only when it is still holding this same ticket.
+  Future<SaleTransaction?> assignParkedSalePayment({
+    required int tokenNo,
+    required String customerName,
+    required String vehicleNo,
+    required PaymentMethod payment,
+    String customerId = '',
+    double cashNow = 0,
+    double accountNow = 0,
+  }) async {
+    if (payment == PaymentMethod.pending) {
+      return null;
+    }
+    final SaleTransaction? current = await _salesDb.byToken(tokenNo);
+    if (current == null || !current.isPaymentPending) {
+      return null;
+    }
+    final String persistVehicle = persistVehicleNo(vehicleNo);
+    if (!isVehicleRegistrationValid(persistVehicle)) {
+      return null;
+    }
+    if (payment == PaymentMethod.udhaar && customerId.trim().isEmpty) {
+      return null;
+    }
+    final ShiftWorkspaceState workspace = ref.read(shiftWorkspaceProvider);
+    final OperatorShiftRecord? activeShift = workspace.activeShift;
+    if (shouldEnforceStationGuards &&
+        (activeShift == null || !activeShift.isOpen)) {
+      debugPrint('[Pending] token=$tokenNo needs an open shift');
+      return null;
+    }
+    final ({PaymentMethod payment, double cashAmount, double accountAmount})
+    split = resolveAccountSplit(
+      payment: payment,
+      saleAmount: current.amountPkr,
+      cashNow: cashNow,
+      accountNow: accountNow,
+    );
+    final PaymentMethod tender = split.payment;
+    if (tender == PaymentMethod.udhaar && customerId.trim().isEmpty) {
+      return null;
+    }
+    final ({
+      double cashAmount,
+      double accountAmount,
+      double pendingAccountAmount,
+    })
+    held = accountPersistSplit(
+      payment: tender,
+      cashAmount: split.cashAmount,
+      accountAmount: split.accountAmount,
+    );
+    final String fulfillment = 'VEHICLE';
+    try {
+      await _salesDb.applyConfirmTender(
+        txn: current,
+        payment: tender,
+        customerName: customerName,
+        vehicleNo: persistVehicle,
+        cashAmount: held.cashAmount,
+        accountAmount: held.accountAmount,
+        pendingAccountAmount: held.pendingAccountAmount,
+        saleType: fulfillment,
+        creditCustomerId: tender == PaymentMethod.udhaar
+            ? customerId.trim()
+            : null,
+        creditShiftId: activeShift?.shiftId,
+      );
+      final SaleTransaction updated =
+          (await _salesDb.byToken(tokenNo)) ??
+          current.copyWith(
+            payment: tender,
+            customerName: customerName.trim().isEmpty
+                ? 'Walk-in'
+                : customerName.trim(),
+            vehicleNo: persistVehicle,
+            cashAmount: held.cashAmount,
+            accountAmount: held.accountAmount,
+            pendingAccountAmount: held.pendingAccountAmount,
+            saleType: fulfillment,
+          );
+      final bool listed = workspace.sales.any(
+        (HelperSaleRecord row) => row.tokenNo == updated.tokenNo,
+      );
+      if (listed) {
+        ref
+            .read(shiftWorkspaceProvider.notifier)
+            .patchSaleTender(
+              tokenNo: updated.tokenNo,
+              payment: updated.payment,
+              cashAmount: updated.cashAmount,
+              accountAmount: updated.accountAmount,
+              pendingAccountAmount: updated.pendingAccountAmount,
+              customerName: updated.customerName,
+              vehicleNo: updated.vehicleNo,
+            );
+      } else {
+        _recordOpenShiftSale(updated);
+      }
+      _releaseHeldFill(unitId: updated.unitId, txn: updated);
+      await _refreshCommittedSales();
+      if (tender == PaymentMethod.udhaar) {
+        try {
+          await reloadCustomerPersistence(ref);
+        } catch (error, stack) {
+          debugPrint('Could not refresh udhaar ledger: $error\n$stack');
+        }
+      }
+      bumpHistoryRevision(ref.read(historyRevisionProvider.notifier));
+      unawaited(ref.read(lowStockAlertProvider.notifier).sync());
+      return updated;
+    } catch (error, stack) {
+      debugPrint('Set payment failed: $error\n$stack');
+      return null;
+    }
+  }
+
+  /// Unlocks the nozzle when it is still showing this ticket.
+  ///
+  /// A later fill on the same pump is left alone. Pending and Set payment
+  /// both use this so the next car is not blocked.
+  void _releaseHeldFill({
+    required int unitId,
+    required SaleTransaction txn,
+  }) {
+    final DispenserUnit unit = state.unit(unitId);
+    if (unit.pendingSavedToken != txn.tokenNo || unit.isDispensing) {
+      return;
+    }
+    _pendingConfirmUnits.remove(unitId);
+    _suppressConfirmUntilReset.add(unitId);
+    _confirmedLiters[unitId] = unit.volumeLiters;
+    unawaited(_sockets.confirmUnit(unitId, token: txn.tokenNo));
+    unawaited(_sockets.ackToken(unitId: unitId, token: txn.tokenNo));
+    _lastPumpingLiters.remove(unitId);
+    _resetCycleTelemetry(unitId);
+    _patchUnit(
+      unitId,
+      unit.copyWith(
+        status: DispenserRunState.idle,
+        amountPkr: txn.amountPkr,
+        volumeLiters: txn.volumeLiters,
+        rate: txn.rate,
+        keypadLocked: false,
+        lastEspTxId: '',
+        pendingSavedToken: 0,
+        lastRupees: formatDispenserPkr(txn.amountPkr),
+        lastLiters: formatLiters(txn.volumeLiters),
+        lastTime: formatClock(txn.timestamp),
+        lastCashier: txn.cashierName,
+        lastCustomer: txn.customerName,
+        lastVehicleNo: txn.vehicleNo,
+        lastPayment: txn.payment,
+        meterCount: txn.closingMeter,
+        clearCycleOpeningMeter: true,
+      ),
+    );
+    _dismissReceiptOverlay(unitId);
+    _syncBuzzer();
+  }
+
   void simulateDispense(int unitId) {
     if (!kDebugMode) {
       return;
@@ -2070,9 +2808,10 @@ class StationController extends Notifier<StationState> {
     state = state.copyWith(sequences: sequences);
   }
 
+  /// Locks or frees the nozzle. A finished fill stays locked until Confirm or Pending.
   Future<void> setKeypadLock({required int unitId, required bool lock}) async {
     if (!lock && _pendingConfirmUnits.contains(unitId)) {
-      // Fueling wait owns the lock until Confirm.
+      // The finished fill owns the lock until Confirm or Pending.
       return;
     }
     if (lock) {
@@ -2369,11 +3108,28 @@ class StationController extends Notifier<StationState> {
     }
   }
 
+  /// Sends FDX hardware OK and writes who pressed it under the live shift.
   void resetFdxBoard(int unitId) {
     if (state.unit(unitId).isDispensing) {
       return;
     }
+    unawaited(_recordFdxOkPress(unitId));
     unawaited(_sockets.resetFdx(unitId));
+  }
+
+  /// Stores date, on-duty operator, and shift whenever the sale-floor OK is used.
+  Future<void> _recordFdxOkPress(int unitId) async {
+    final OperatorShiftRecord? open =
+        ref.read(shiftWorkspaceProvider).activeShift;
+    final String operatorId = open?.operatorId.trim().isNotEmpty == true
+        ? open!.operatorId.trim()
+        : await DatabaseHelper.instance.auditOperatorId();
+    final int? shiftId = parseShiftPk(open?.shiftId ?? '');
+    await DatabaseHelper.instance.insertFdxOkLog(
+      unitId: unitId,
+      operatorId: operatorId,
+      shiftId: shiftId,
+    );
   }
 
   void connectUnit(int unitId) {
@@ -2471,34 +3227,60 @@ class StationController extends Notifier<StationState> {
     return updated;
   }
 
+  /// Confirms a waiting transfer. An Udhaar ticket with an empty Udhaar
+  /// amount is saved as Account and is not charged to the customer.
   Future<SaleTransaction?> confirmPendingAccountTransfer({
     required int tokenNo,
     required double cashAmount,
     double? pendingAccountAmount,
+    double? udhaarAmount,
   }) async {
     final SaleTransaction? current = await _salesDb.byToken(tokenNo);
     if (current == null || !current.isAccountPending) {
       return null;
     }
+    final bool fromUdhaar = current.payment == PaymentMethod.udhaar;
     final ({PaymentMethod payment, double cashAmount, double accountAmount})
-    confirmed = current.payment == PaymentMethod.udhaar
-        ? (
-            payment: PaymentMethod.udhaar,
-            cashAmount: cashAmount,
-            accountAmount: pendingAccountAmount ?? current.pendingAccountAmount,
-          )
-        : resolvePendingAccountConfirm(
-            payment: current.payment,
-            saleAmount: current.amountPkr,
-            cashAmount: cashAmount,
-            pendingAccountAmount:
-                pendingAccountAmount ?? current.pendingAccountAmount,
-          );
+    confirmed;
+    if (fromUdhaar) {
+      final ({
+        PaymentMethod payment,
+        double cashAmount,
+        double accountAmount,
+        double udhaarAmount,
+      })
+      udhaar = resolveUdhaarPendingConfirm(
+        saleAmount: current.amountPkr,
+        cashAmount: cashAmount,
+        udhaarAmount:
+            udhaarAmount ??
+            udhaarCreditRupees(
+              saleAmount: current.amountPkr,
+              cashAmount: current.cashAmount,
+              accountAmount: current.pendingAccountAmount,
+            ).toDouble(),
+        accountAmount: pendingAccountAmount ?? current.pendingAccountAmount,
+      );
+      confirmed = (
+        payment: udhaar.payment,
+        cashAmount: udhaar.cashAmount,
+        accountAmount: udhaar.accountAmount,
+      );
+    } else {
+      confirmed = resolvePendingAccountConfirm(
+        payment: current.payment,
+        saleAmount: current.amountPkr,
+        cashAmount: cashAmount,
+        pendingAccountAmount:
+            pendingAccountAmount ?? current.pendingAccountAmount,
+      );
+    }
     final SaleTransaction? updated = await _salesDb.confirmPendingAccount(
       tokenNo: tokenNo,
       receivedAmount: confirmed.accountAmount,
       cashAmount: confirmed.cashAmount,
       payment: confirmed.payment,
+      adjustUdhaarLedger: fromUdhaar,
     );
     await _refreshCommittedSales();
     bumpHistoryRevision(ref.read(historyRevisionProvider.notifier));
@@ -2512,6 +3294,13 @@ class StationController extends Notifier<StationState> {
             accountAmount: updated.accountAmount,
             pendingAccountAmount: updated.pendingAccountAmount,
           );
+    }
+    if (fromUdhaar) {
+      try {
+        await reloadCustomerPersistence(ref);
+      } catch (error, stack) {
+        debugPrint('Could not refresh udhaar ledger: $error\n$stack');
+      }
     }
     return updated;
   }

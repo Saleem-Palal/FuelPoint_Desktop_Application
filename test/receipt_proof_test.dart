@@ -160,7 +160,7 @@ void main() {
     final img.Image out = optimizeProofPhoto(
       gray,
       maxWidth: 48,
-      tune: const ProofTune(contrast: 1.5, gamma: 1.4, threshold: 128),
+      tune: const ProofTune(paperNoise: 0),
     );
     expect(out.width, 48);
     bool sawInk = false;
@@ -188,7 +188,7 @@ void main() {
     final img.Image out = optimizeProofPhoto(
       screen,
       maxWidth: 64,
-      tune: const ProofTune(contrast: 1.5, gamma: 1.4, threshold: 128),
+      tune: const ProofTune(brightness: 10, contrast: 20, paperNoise: 0),
     );
     int ink = 0;
     int paper = 0;
@@ -202,15 +202,13 @@ void main() {
     expect(paper, greaterThan(ink));
   });
 
-  test('rasterProofPhoto uses live contrast gamma and threshold', () {
+  test('rasterProofPhoto uses live brightness contrast and threshold', () {
     final img.Image screen = img.Image(width: 32, height: 32, numChannels: 4);
     img.fill(screen, color: img.ColorRgb8(160, 160, 160));
     final Uint8List jpeg = Uint8List.fromList(img.encodePng(screen));
     final Uint8List out = rasterProofPhoto(
       jpeg: jpeg,
-      contrast: 1.5,
-      gamma: 1.4,
-      threshold: 128,
+      tune: const ProofTune(brightness: 20, contrast: 40, paperNoise: 0),
       maxWidth: 32,
     );
     final img.Image decoded = img.decodeImage(out)!;
@@ -223,9 +221,98 @@ void main() {
     expect(paper, greaterThan(32 * 32 ~/ 2));
   });
 
-  test('thermal preview keeps grayscale receipt without stacking proof', () {
+  test(
+    'thermal dot preview is the spooler 1-bit packing of the saved jpeg',
+    () {
+      final img.Image screen = img.Image(width: 40, height: 24, numChannels: 4);
+      img.fill(screen, color: img.ColorRgb8(150, 150, 150));
+      final Uint8List jpeg = rasterProofPhoto(
+        jpeg: Uint8List.fromList(img.encodeJpg(screen, quality: 90)),
+        tune: const ProofTune(
+          ditherMode: ThermalDitherMode.threshold,
+          threshold: 140,
+          paperNoise: 0,
+        ),
+        maxWidth: 40,
+      );
+      final Uint8List png = thermalDotPreviewPng(jpeg, maxWidth: 40);
+      final img.Image dots = img.decodeImage(png)!;
+      expect(dots.width, 40);
+      for (final img.Pixel pixel in dots) {
+        final int red = pixel.r.toInt();
+        expect(red == 0 || red == 255, isTrue);
+        expect(pixel.g.toInt(), red);
+        expect(pixel.b.toInt(), red);
+      }
+    },
+  );
+
+  test('threshold cut and dither modes change the same gray', () {
+    final img.Image gray = img.Image(width: 24, height: 16, numChannels: 4);
+    img.fill(gray, color: img.ColorRgb8(110, 110, 110));
+    final img.Image hard = optimizeProofPhoto(
+      gray,
+      maxWidth: 24,
+      tune: const ProofTune(
+        ditherMode: ThermalDitherMode.threshold,
+        threshold: 140,
+        paperNoise: 0,
+      ),
+    );
+    expect(hard.getPixel(0, 0).r.toInt(), 0);
+    final img.Image lifted = optimizeProofPhoto(
+      gray,
+      maxWidth: 24,
+      tune: const ProofTune(
+        ditherMode: ThermalDitherMode.threshold,
+        threshold: 80,
+        paperNoise: 0,
+      ),
+    );
+    expect(lifted.getPixel(0, 0).r.toInt(), 255);
+
+    final img.Image ramp = img.Image(width: 32, height: 8, numChannels: 4);
+    for (int y = 0; y < 8; y++) {
+      for (int x = 0; x < 32; x++) {
+        final int v = (x * 255 / 31).round();
+        ramp.setPixelRgba(x, y, v, v, v, 255);
+      }
+    }
+    final img.Image floyd = optimizeProofPhoto(
+      ramp,
+      maxWidth: 32,
+      tune: const ProofTune(
+        ditherMode: ThermalDitherMode.floydSteinberg,
+        paperNoise: 0,
+      ),
+    );
+    final img.Image atkinson = optimizeProofPhoto(
+      ramp,
+      maxWidth: 32,
+      tune: const ProofTune(paperNoise: 0),
+    );
+    bool differs = false;
+    for (int i = 0; i < 32 * 8; i++) {
+      if (floyd.getPixel(i % 32, i ~/ 32).r !=
+          atkinson.getPixel(i % 32, i ~/ 32).r) {
+        differs = true;
+        break;
+      }
+    }
+    expect(differs, isTrue);
+  });
+
+  test('thermal preview is 1-bit 80mm paper matching the printer head', () {
     final img.Image receipt = img.Image(width: 200, height: 80);
     img.fill(receipt, color: img.ColorRgb8(180, 40, 40));
+    img.fillRect(
+      receipt,
+      x1: 0,
+      y1: 0,
+      x2: 40,
+      y2: 80,
+      color: img.ColorRgb8(250, 250, 250),
+    );
     final img.Image proof = img.Image(width: 200, height: 40);
     img.fill(proof, color: img.ColorRgb8(40, 40, 180));
     final Uint8List png = composeThermalPreviewPng(
@@ -235,9 +322,11 @@ void main() {
     final img.Image preview = img.decodeImage(png)!;
     expect(preview.width, ReceiptProofRaster.dots80mm);
     expect(preview.height, lessThan(250));
-    final img.Pixel receiptPx = preview.getPixel(10, 10);
-    expect(receiptPx.r, receiptPx.g);
-    expect(receiptPx.r == 0 || receiptPx.r == 255, isFalse);
+    final img.Pixel paperPx = preview.getPixel(10, 10);
+    final img.Pixel inkPx = preview.getPixel(preview.width - 10, 10);
+    expect(paperPx.r, ThermalPaperTint.receipt.paperRgb >> 16);
+    expect(inkPx.r, ThermalPaperTint.receipt.inkRgb >> 16);
+    expect(paperPx.r == inkPx.r, isFalse);
   });
 
   test('screenshot copy facts use pending account amount', () {
@@ -263,24 +352,27 @@ void main() {
     expect(facts.operatorName, 'Amir');
   });
 
-  test('bank and EasyPaisa print a third screenshot slip when proof exists', () {
-    final SaleTransaction digital = SaleTransaction(
-      tokenNo: 200003,
-      unitId: 1,
-      fuelType: kDieselFuelType,
-      amountPkr: 1000,
-      volumeLiters: 4,
-      rate: 250,
-      meterCount: 1,
-      timestamp: DateTime(2026, 10, 22),
-      payment: PaymentMethod.easyPaisa,
-      accountAmount: 1000,
-      proofImagePath: r'C:\FuelPointData\receipt_proofs\a.jpg',
-    );
-    expect(digital.thermalSlipCount, 3);
-    expect(digital.copyWith(proofImagePath: '').thermalSlipCount, 2);
-    expect(PaymentMethod.udhaar.printsScreenshotCopy, isTrue);
-  });
+  test(
+    'bank and EasyPaisa print a third screenshot slip when proof exists',
+    () {
+      final SaleTransaction digital = SaleTransaction(
+        tokenNo: 200003,
+        unitId: 1,
+        fuelType: kDieselFuelType,
+        amountPkr: 1000,
+        volumeLiters: 4,
+        rate: 250,
+        meterCount: 1,
+        timestamp: DateTime(2026, 10, 22),
+        payment: PaymentMethod.easyPaisa,
+        accountAmount: 1000,
+        proofImagePath: r'C:\FuelPointData\receipt_proofs\a.jpg',
+      );
+      expect(digital.thermalSlipCount, 3);
+      expect(digital.copyWith(proofImagePath: '').thermalSlipCount, 2);
+      expect(PaymentMethod.udhaar.printsScreenshotCopy, isTrue);
+    },
+  );
 
   test('fromMap keeps proof_image_path', () {
     final SaleTransaction txn = SaleTransaction.fromMap(<String, Object?>{

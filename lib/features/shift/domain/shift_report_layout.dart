@@ -153,23 +153,33 @@ List<HelperSaleRecord> shiftReportAccountSales(
   bool showUnit5 = false,
   int? unitId,
 }) {
-  final List<HelperSaleRecord> rows = sales
-      .where((HelperSaleRecord row) {
-        if (!isShiftReportAccountSale(row)) {
-          return false;
-        }
-        if (isDirectSaleUnit(row.unitId)) {
-          return includeShiftReportDirectSales(unitId: unitId);
-        }
-        return includeShiftReportUnit(
-          row.unitId,
-          showUnit5: showUnit5,
-          unitId: unitId,
-        );
-      })
-      .toList();
-  rows.sort(compareShiftReportSales);
+  final List<HelperSaleRecord> rows = sales.where((HelperSaleRecord row) {
+    if (!isShiftReportAccountSale(row)) {
+      return false;
+    }
+    if (isDirectSaleUnit(row.unitId)) {
+      return includeShiftReportDirectSales(unitId: unitId);
+    }
+    return includeShiftReportUnit(
+      row.unitId,
+      showUnit5: showUnit5,
+      unitId: unitId,
+    );
+  }).toList();
+  rows.sort(compareShiftReportAccountSalesNewestFirst);
   return rows;
+}
+
+/// Account PDF table: newest sale first, not grouped by unit.
+int compareShiftReportAccountSalesNewestFirst(
+  HelperSaleRecord a,
+  HelperSaleRecord b,
+) {
+  final int byTime = b.timestamp.compareTo(a.timestamp);
+  if (byTime != 0) {
+    return byTime;
+  }
+  return b.tokenNo.compareTo(a.tokenNo);
 }
 
 List<UnifiedUdhaarRow> shiftUdhaarIssuedRows(List<UnifiedUdhaarRow> rows) {
@@ -318,6 +328,8 @@ String shiftReportPaymentLabel(PaymentMethod payment) {
     case PaymentMethod.bankAccount:
     case PaymentMethod.easyPaisa:
       return 'ACC';
+    case PaymentMethod.pending:
+      return 'Pend';
   }
 }
 
@@ -326,13 +338,7 @@ String shiftSalePaymentLabel(HelperSaleRecord row, {bool short = false}) {
   if (row.isTest) {
     return 'Test';
   }
-  final String base = short
-      ? shiftReportPaymentLabel(row.payment)
-      : row.payment.label;
-  if (row.pendingAccountAmount > 0) {
-    return '$base · Pending';
-  }
-  return base;
+  return short ? shiftReportPaymentLabel(row.payment) : row.payment.label;
 }
 
 /// Account cell for a shift row. The shift Account total still uses

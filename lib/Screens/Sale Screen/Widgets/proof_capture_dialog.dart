@@ -6,12 +6,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/theme/dispensr_theme.dart';
+import '../../../features/shift/presentation/shift_providers.dart';
 import '../../../features/station/data/receipt_proof_raster.dart';
 import '../../../features/station/data/receipt_proof_storage.dart';
 import '../../../features/station/data/webcam_windows.dart';
 import '../../../features/station/domain/dispenser_models.dart';
 import '../../../features/station/domain/money_format.dart';
 import '../../../features/station/presentation/station_providers.dart';
+import '../../../providers/auth_provider.dart';
 import 'Services/receipt_preview_widget.dart';
 
 Future<SaleTransaction?> showProofCaptureDialog({
@@ -80,7 +82,7 @@ class ProofCaptureDialog extends ConsumerStatefulWidget {
 
 class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
   final ReceiptProofStorage _storage = ReceiptProofStorage();
-  final ValueNotifier<Uint8List?> _stillPreview = ValueNotifier<Uint8List?>(
+  final ValueNotifier<Uint8List?> _thermalDots = ValueNotifier<Uint8List?>(
     null,
   );
   final ValueNotifier<bool> _thermalMode = ValueNotifier<bool>(true);
@@ -90,8 +92,6 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
   String? _cameraError;
   bool _starting = true;
   bool _busy = false;
-  bool _previewBusy = false;
-  bool _previewQueued = false;
   bool _fullBusy = false;
   bool _fullQueued = false;
   ProofTune _tune = const ProofTune();
@@ -99,7 +99,6 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
   final GlobalKey _previewPaneKey = GlobalKey();
   final GlobalKey _frameKey = GlobalKey();
   Timer? _previewDebounce;
-  int _previewGen = 0;
   int _fullGen = 0;
   bool _closed = false;
 
@@ -109,21 +108,51 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
 
   ScreenshotCopyFacts get _facts {
     final ScreenshotCopyFacts? custom = widget.facts;
+    final ScreenshotCopyFacts raw;
     if (custom != null) {
-      return custom;
-    }
-    final SaleTransaction? sale = _txn;
-    if (sale != null) {
-      return ScreenshotCopyFacts.fromSale(sale);
+      raw = custom;
+    } else {
+      final SaleTransaction? sale = _txn;
+      if (sale != null) {
+        raw = ScreenshotCopyFacts.fromSale(sale);
+      } else {
+        raw = ScreenshotCopyFacts(
+          tokenLabel: formatTokenNo(_fileTokenNo),
+          customerName: 'Walk-in',
+          accountAmountPkr: 0,
+          operatorName: '',
+          dateLabel: formatDateOnly(DateTime.now()),
+          timeLabel: formatClock(DateTime.now()),
+        );
+      }
     }
     return ScreenshotCopyFacts(
-      tokenLabel: formatTokenNo(_fileTokenNo),
-      customerName: 'Walk-in',
-      accountAmountPkr: 0,
-      operatorName: 'Operator',
-      dateLabel: formatDateOnly(DateTime.now()),
-      timeLabel: formatClock(DateTime.now()),
+      tokenLabel: raw.tokenLabel,
+      customerName: raw.customerName,
+      accountAmountPkr: raw.accountAmountPkr,
+      operatorName: _operatorOnReceipt(raw.operatorName),
+      dateLabel: raw.dateLabel,
+      timeLabel: raw.timeLabel,
     );
+  }
+
+  /// Shift operator, then the signed-in name. The placeholder "Operator" is not a name.
+  String _operatorOnReceipt(String stored) {
+    final String current = stored.trim();
+    if (current.isNotEmpty && current != 'Operator') {
+      return current;
+    }
+    final String onShift =
+        ref.watch(shiftWorkspaceProvider).activeShift?.operatorName.trim() ??
+        '';
+    if (onShift.isNotEmpty) {
+      return onShift;
+    }
+    final String signedIn = ref.watch(authProvider).activeOperatorName.trim();
+    if (signedIn.isNotEmpty) {
+      return signedIn;
+    }
+    return current.isEmpty ? 'Operator' : current;
   }
 
   String get _title {
@@ -146,11 +175,10 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
     _closed = true;
     _previewDebounce?.cancel();
     _previewDebounce = null;
-    _previewGen++;
     _fullGen++;
     final CameraController? camera = _camera;
     _camera = null;
-    _stillPreview.dispose();
+    _thermalDots.dispose();
     _thermalMode.dispose();
     unawaited(camera?.dispose());
     super.dispose();
@@ -229,6 +257,7 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
       }
       _safeSetState(() {
         _starting = false;
+        _camera = null;
         _cameraError = friendlyWebcamError(error);
       });
       ScaffoldMessenger.of(context).showSnackBar(
@@ -276,57 +305,18 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
     ];
   }
 
-  List<Object> _rasterJobArgs(
-    Uint8List cropped, {
-    required double maxWidth,
-    required bool dither,
-  }) {
+  List<Object> _rasterJobArgs(Uint8List cropped, {required double maxWidth}) {
+    final ProofTune tune = _tune.clamp();
     return <Object>[
       Uint8List.fromList(cropped),
-      _tune.contrast,
-      _tune.gamma,
-      _tune.threshold,
+      tune.contrast,
+      tune.brightness,
+      tune.threshold,
       maxWidth,
-      dither ? 1.0 : 0.0,
+      tune.paperNoise,
+      tune.ditherMode.index.toDouble(),
+      tune.paperTint.index.toDouble(),
     ];
-  }
-
-  Future<void> _runPreviewRaster() async {
-    final Uint8List? cropped = _croppedColor;
-    if (cropped == null) {
-      return;
-    }
-    if (_previewBusy) {
-      _previewQueued = true;
-      return;
-    }
-    _previewBusy = true;
-    try {
-      do {
-        _previewQueued = false;
-        final int gen = ++_previewGen;
-        final ProofTune tune = _tune;
-        final Uint8List bytes = await compute(rasterProofPhotoJob, <Object>[
-          Uint8List.fromList(cropped),
-          tune.contrast,
-          tune.gamma,
-          tune.threshold,
-          ReceiptProofRaster.previewWidth.toDouble(),
-          0.0,
-        ]);
-        if (!_canUpdate) {
-          break;
-        }
-        if (gen != _previewGen) {
-          continue;
-        }
-        _stillPreview.value = bytes;
-      } while (_previewQueued && _canUpdate);
-    } catch (error, stack) {
-      debugPrint('Proof preview raster failed: $error\n$stack');
-    } finally {
-      _previewBusy = false;
-    }
   }
 
   Future<void> _runFullRaster() async {
@@ -343,12 +333,11 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
       do {
         _fullQueued = false;
         final int gen = ++_fullGen;
-        final Uint8List bytes = await compute(
-          rasterProofPhotoJob,
+        final List<Uint8List> pair = await compute(
+          rasterProofPrintPairJob,
           _rasterJobArgs(
             cropped,
             maxWidth: ReceiptProofRaster.dots80mm.toDouble(),
-            dither: true,
           ),
         );
         if (!_canUpdate) {
@@ -357,8 +346,8 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
         if (gen != _fullGen) {
           continue;
         }
-        _printProof = bytes;
-        _safeSetState(() {});
+        _printProof = pair.first;
+        _thermalDots.value = pair.last;
       } while (_fullQueued && _canUpdate);
     } catch (error, stack) {
       debugPrint('Proof print raster failed: $error\n$stack');
@@ -370,18 +359,12 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
   void _onTuneChanged(ProofTune next) {
     _tune = next.clamp();
     _previewDebounce?.cancel();
-    _previewDebounce = Timer(const Duration(milliseconds: 100), () {
-      if (!_canUpdate) {
-        return;
-      }
-      unawaited(_runPreviewRaster());
-    });
+    unawaited(_runFullRaster());
   }
 
   void _onTuneChangeEnd(ProofTune next) {
     _tune = next.clamp();
     _previewDebounce?.cancel();
-    unawaited(_runPreviewRaster());
     unawaited(_runFullRaster());
     unawaited(_persistTune());
   }
@@ -405,14 +388,17 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
       if (!_canUpdate) {
         return;
       }
+      final CameraController? held = _camera;
       _safeSetState(() {
         _croppedColor = cropped;
         _printProof = null;
+        _camera = null;
       });
       _thermalMode.value = true;
-      _stillPreview.value = cropped;
-      await _runPreviewRaster();
+      _thermalDots.value = null;
       unawaited(_runFullRaster());
+      await WidgetsBinding.instance.endOfFrame;
+      await _releaseHeldCamera(held);
     } catch (error, stack) {
       debugPrint('Webcam snap failed: $error\n$stack');
       if (!_canUpdate) {
@@ -428,18 +414,29 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
     }
   }
 
+  Future<void> _releaseHeldCamera(CameraController? camera) async {
+    if (camera == null) {
+      return;
+    }
+    try {
+      await camera.dispose();
+    } catch (error, stack) {
+      debugPrint('Webcam release failed: $error\n$stack');
+    }
+  }
+
   void _retake() {
     if (!_canUpdate) {
       return;
     }
     _previewDebounce?.cancel();
-    _previewGen++;
     _fullGen++;
-    _stillPreview.value = null;
+    _thermalDots.value = null;
     _safeSetState(() {
       _croppedColor = null;
       _printProof = null;
     });
+    unawaited(_startCamera());
   }
 
   Future<void> _confirmSave() async {
@@ -608,26 +605,21 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
             ),
             Expanded(
               child: ColoredBox(
-                color: const Color(0xFFFFFFFF),
+                color: const Color(0xFFE7E2DC),
                 child: ValueListenableBuilder<bool>(
                   valueListenable: _thermalMode,
                   builder: (BuildContext context, bool thermal, _) {
                     return ValueListenableBuilder<Uint8List?>(
-                      valueListenable: _stillPreview,
-                      builder: (BuildContext context, Uint8List? preview, _) {
-                        final Uint8List? bytes =
-                            _printProof ?? preview ?? _croppedColor;
-                        return Padding(
+                      valueListenable: _thermalDots,
+                      builder: (BuildContext context, Uint8List? dots, _) {
+                        final Uint8List? shown = thermal ? dots : _croppedColor;
+                        return SingleChildScrollView(
                           padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
-                          child: FittedBox(
-                            fit: BoxFit.contain,
-                            alignment: Alignment.topCenter,
-                            child: screenshotCopyReceipt(
+                          child: Center(
+                            child: ThermalPrinterSimulator(
                               facts: _facts,
-                              proofImage: bytes == null
-                                  ? null
-                                  : MemoryImage(bytes),
-                              forPrint: true,
+                              thermal: thermal,
+                              proofBytes: shown,
                             ),
                           ),
                         );
@@ -660,7 +652,7 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
               child: hasSnap
                   ? _ProofStillView(
                       thermalMode: _thermalMode,
-                      previewBytes: _stillPreview,
+                      previewBytes: _thermalDots,
                       colorBytes: _croppedColor,
                     )
                   : _livePreview(tokens),
@@ -746,44 +738,44 @@ class _ProofCaptureDialogState extends ConsumerState<ProofCaptureDialog> {
               ),
             ),
             Positioned(
-                left: 12,
-                right: 12,
-                bottom: 12,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(
-                      'Hold the phone sideways (landscape) so the receipt fills the frame.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontFamily: 'Roboto',
-                        fontWeight: FontWeight.w600,
-                        fontSize: 12,
-                        color: tokens.card,
-                        shadows: const <Shadow>[
-                          Shadow(blurRadius: 8, color: Color(0xCC000000)),
-                        ],
-                      ),
+              left: 12,
+              right: 12,
+              bottom: 12,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Text(
+                    'Hold the phone sideways (landscape) so the receipt fills the frame.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontFamily: 'Roboto',
+                      fontWeight: FontWeight.w600,
+                      fontSize: 12,
+                      color: tokens.card,
+                      shadows: const <Shadow>[
+                        Shadow(blurRadius: 8, color: Color(0xCC000000)),
+                      ],
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'فون کو لیٹا کر رسید فریم کے اندر رکھیں۔',
-                      textAlign: TextAlign.center,
-                      textDirection: TextDirection.rtl,
-                      style: TextStyle(
-                        fontFamily: 'NotoNastaliqUrdu',
-                        fontWeight: FontWeight.w400,
-                        fontSize: 12,
-                        height: 1.8,
-                        color: tokens.card,
-                        shadows: const <Shadow>[
-                          Shadow(blurRadius: 8, color: Color(0xCC000000)),
-                        ],
-                      ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    'فون کو لیٹا کر رسید فریم کے اندر رکھیں۔',
+                    textAlign: TextAlign.center,
+                    textDirection: TextDirection.rtl,
+                    style: TextStyle(
+                      fontFamily: 'NotoNastaliqUrdu',
+                      fontWeight: FontWeight.w400,
+                      fontSize: 12,
+                      height: 1.8,
+                      color: tokens.card,
+                      shadows: const <Shadow>[
+                        Shadow(blurRadius: 8, color: Color(0xCC000000)),
+                      ],
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
+            ),
           ],
         );
       },
@@ -812,9 +804,10 @@ class _ProofStillView extends StatelessWidget {
           return ValueListenableBuilder<Uint8List?>(
             valueListenable: previewBytes,
             builder: (BuildContext context, Uint8List? preview, _) {
-              final Uint8List? bytes = thermal
-                  ? (preview ?? colorBytes)
-                  : colorBytes;
+              if (thermal && preview == null) {
+                return const Center(child: CircularProgressIndicator());
+              }
+              final Uint8List? bytes = thermal ? preview : colorBytes;
               if (bytes == null) {
                 return const Center(child: CircularProgressIndicator());
               }
@@ -822,7 +815,9 @@ class _ProofStillView extends StatelessWidget {
                 bytes,
                 fit: BoxFit.contain,
                 gaplessPlayback: true,
-                filterQuality: FilterQuality.medium,
+                filterQuality: thermal
+                    ? FilterQuality.none
+                    : FilterQuality.medium,
               );
             },
           );
@@ -946,60 +941,14 @@ class _ProofTuneControlsState extends State<_ProofTuneControls> {
                 ],
               ),
             ),
-            _slider(
+            _choice<ThermalDitherMode>(
               tokens: tokens,
-              label: 'Contrast',
-              value: _tune.contrast,
-              min: ProofTune.minContrast,
-              max: ProofTune.maxContrast,
-              display: _tune.contrast.toStringAsFixed(2),
-              onChanged: (double v) {
-                _emit(
-                  ProofTune(
-                    contrast: v,
-                    gamma: _tune.gamma,
-                    threshold: _tune.threshold,
-                  ),
-                  ended: false,
-                );
-              },
-              onChangeEnd: (double v) {
-                _emit(
-                  ProofTune(
-                    contrast: v,
-                    gamma: _tune.gamma,
-                    threshold: _tune.threshold,
-                  ),
-                  ended: true,
-                );
-              },
-            ),
-            _slider(
-              tokens: tokens,
-              label: 'Gamma',
-              value: _tune.gamma,
-              min: ProofTune.minGamma,
-              max: ProofTune.maxGamma,
-              display: _tune.gamma.toStringAsFixed(2),
-              onChanged: (double v) {
-                _emit(
-                  ProofTune(
-                    contrast: _tune.contrast,
-                    gamma: v,
-                    threshold: _tune.threshold,
-                  ),
-                  ended: false,
-                );
-              },
-              onChangeEnd: (double v) {
-                _emit(
-                  ProofTune(
-                    contrast: _tune.contrast,
-                    gamma: v,
-                    threshold: _tune.threshold,
-                  ),
-                  ended: true,
-                );
+              label: 'Dithering',
+              value: _tune.ditherMode,
+              items: ThermalDitherMode.values,
+              itemLabel: (ThermalDitherMode mode) => mode.label,
+              onChanged: (ThermalDitherMode mode) {
+                _emit(_tune.copyWith(ditherMode: mode), ended: true);
               },
             ),
             _slider(
@@ -1008,31 +957,129 @@ class _ProofTuneControlsState extends State<_ProofTuneControls> {
               value: _tune.threshold,
               min: ProofTune.minThreshold,
               max: ProofTune.maxThreshold,
-              divisions: 255,
+              divisions: 254,
+              enabled: _tune.ditherMode == ThermalDitherMode.threshold,
               display: _tune.threshold.round().toString(),
               onChanged: (double v) {
-                _emit(
-                  ProofTune(
-                    contrast: _tune.contrast,
-                    gamma: _tune.gamma,
-                    threshold: v,
-                  ),
-                  ended: false,
-                );
+                _emit(_tune.copyWith(threshold: v), ended: false);
               },
               onChangeEnd: (double v) {
-                _emit(
-                  ProofTune(
-                    contrast: _tune.contrast,
-                    gamma: _tune.gamma,
-                    threshold: v,
-                  ),
-                  ended: true,
-                );
+                _emit(_tune.copyWith(threshold: v), ended: true);
+              },
+            ),
+            _slider(
+              tokens: tokens,
+              label: 'Brightness',
+              value: _tune.brightness,
+              min: ProofTune.minBrightness,
+              max: ProofTune.maxBrightness,
+              divisions: 200,
+              display: _tune.brightness.round().toString(),
+              onChanged: (double v) {
+                _emit(_tune.copyWith(brightness: v), ended: false);
+              },
+              onChangeEnd: (double v) {
+                _emit(_tune.copyWith(brightness: v), ended: true);
+              },
+            ),
+            _slider(
+              tokens: tokens,
+              label: 'Contrast',
+              value: _tune.contrast,
+              min: ProofTune.minContrast,
+              max: ProofTune.maxContrast,
+              divisions: 200,
+              display: _tune.contrast.round().toString(),
+              onChanged: (double v) {
+                _emit(_tune.copyWith(contrast: v), ended: false);
+              },
+              onChangeEnd: (double v) {
+                _emit(_tune.copyWith(contrast: v), ended: true);
+              },
+            ),
+            _slider(
+              tokens: tokens,
+              label: 'Paper noise',
+              value: _tune.paperNoise,
+              min: ProofTune.minPaperNoise,
+              max: ProofTune.maxPaperNoise,
+              divisions: 100,
+              display: '${_tune.paperNoise.round()}%',
+              onChanged: (double v) {
+                _emit(_tune.copyWith(paperNoise: v), ended: false);
+              },
+              onChangeEnd: (double v) {
+                _emit(_tune.copyWith(paperNoise: v), ended: true);
+              },
+            ),
+            _choice<ThermalPaperTint>(
+              tokens: tokens,
+              label: 'Paper tint',
+              value: _tune.paperTint,
+              items: ThermalPaperTint.values,
+              itemLabel: (ThermalPaperTint tint) => tint.label,
+              onChanged: (ThermalPaperTint tint) {
+                _emit(_tune.copyWith(paperTint: tint), ended: true);
               },
             ),
             const SizedBox(height: 6),
           ],
+        ],
+      ),
+    );
+  }
+
+  Widget _choice<T>({
+    required DispensrTokens tokens,
+    required String label,
+    required T value,
+    required List<T> items,
+    required String Function(T item) itemLabel,
+    required ValueChanged<T> onChanged,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+      child: Row(
+        children: <Widget>[
+          SizedBox(
+            width: 92,
+            child: Text(
+              label,
+              style: TextStyle(
+                fontFamily: 'Roboto',
+                fontSize: 11,
+                color: tokens.inkMuted,
+              ),
+            ),
+          ),
+          Expanded(
+            child: DropdownButton<T>(
+              value: value,
+              isExpanded: true,
+              isDense: true,
+              underline: const SizedBox.shrink(),
+              items: <DropdownMenuItem<T>>[
+                for (final T item in items)
+                  DropdownMenuItem<T>(
+                    value: item,
+                    child: Text(
+                      itemLabel(item),
+                      style: TextStyle(
+                        fontFamily: 'Roboto',
+                        fontSize: 12,
+                        color: tokens.ink,
+                      ),
+                    ),
+                  ),
+              ],
+              onChanged: (T? next) {
+                if (next == null) {
+                  return;
+                }
+                onChanged(next);
+              },
+            ),
+          ),
         ],
       ),
     );
@@ -1048,19 +1095,22 @@ class _ProofTuneControlsState extends State<_ProofTuneControls> {
     required ValueChanged<double> onChanged,
     required ValueChanged<double> onChangeEnd,
     int? divisions,
+    bool enabled = true,
   }) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 8, 0),
       child: Row(
         children: <Widget>[
           SizedBox(
-            width: 78,
+            width: 92,
             child: Text(
               label,
               style: TextStyle(
                 fontFamily: 'Roboto',
                 fontSize: 11,
-                color: tokens.inkMuted,
+                color: enabled
+                    ? tokens.inkMuted
+                    : tokens.inkMuted.withValues(alpha: 0.45),
               ),
             ),
           ),
@@ -1071,8 +1121,8 @@ class _ProofTuneControlsState extends State<_ProofTuneControls> {
               max: max,
               divisions: divisions,
               label: display,
-              onChanged: onChanged,
-              onChangeEnd: onChangeEnd,
+              onChanged: enabled ? onChanged : null,
+              onChangeEnd: enabled ? onChangeEnd : null,
             ),
           ),
           SizedBox(

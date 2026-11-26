@@ -197,6 +197,7 @@ class SettingsState {
     this.showManualKeypadUnlock = false,
     this.showReceiptPreview = false,
     this.showRecentSaleEdit = false,
+    this.showShiftPeekKpis = true,
     this.lowStockThresholdLiters = 0,
     this.receiptFooter = ReceiptFooterSettings.defaults,
   });
@@ -224,6 +225,7 @@ class SettingsState {
   final bool showManualKeypadUnlock;
   final bool showReceiptPreview;
   final bool showRecentSaleEdit;
+  final bool showShiftPeekKpis;
 
   /// Diesel tank liters that trigger the post-sale toast. `0` disables it.
   final double lowStockThresholdLiters;
@@ -275,6 +277,7 @@ class SettingsState {
     bool? showManualKeypadUnlock,
     bool? showReceiptPreview,
     bool? showRecentSaleEdit,
+    bool? showShiftPeekKpis,
     double? lowStockThresholdLiters,
     ReceiptFooterSettings? receiptFooter,
   }) {
@@ -313,6 +316,7 @@ class SettingsState {
           showManualKeypadUnlock ?? this.showManualKeypadUnlock,
       showReceiptPreview: showReceiptPreview ?? this.showReceiptPreview,
       showRecentSaleEdit: showRecentSaleEdit ?? this.showRecentSaleEdit,
+      showShiftPeekKpis: showShiftPeekKpis ?? this.showShiftPeekKpis,
       lowStockThresholdLiters:
           lowStockThresholdLiters ?? this.lowStockThresholdLiters,
       receiptFooter: receiptFooter ?? this.receiptFooter,
@@ -336,6 +340,7 @@ class SettingsState {
       showManualKeypadUnlock: false,
       showReceiptPreview: false,
       showRecentSaleEdit: false,
+      showShiftPeekKpis: true,
     );
   }
 }
@@ -394,6 +399,9 @@ class SettingsNotifier extends Notifier<SettingsState> {
       final String? showRecentSaleEditRaw = await _db.readSetting(
         DatabaseHelper.settingShowRecentSaleEdit,
       );
+      final String? showShiftPeekKpisRaw = await _db.readSetting(
+        DatabaseHelper.settingShowShiftPeekKpis,
+      );
       final String? thresholdRaw = await _db.readSetting(
         DatabaseHelper.settingLowStockThresholdLiters,
       );
@@ -422,6 +430,7 @@ class SettingsNotifier extends Notifier<SettingsState> {
         showManualKeypadUnlock: showManualKeypadUnlockRaw == '1',
         showReceiptPreview: showReceiptPreviewRaw == '1',
         showRecentSaleEdit: showRecentSaleEditRaw == '1',
+        showShiftPeekKpis: showShiftPeekKpisRaw != '0',
         lowStockThresholdLiters: sanitizeLowStockThreshold(thresholdRaw),
         receiptFooter: ReceiptFooterSettings.fromStorage(
           text: footerText,
@@ -727,6 +736,7 @@ class SettingsNotifier extends Notifier<SettingsState> {
             : state.showManualKeypadUnlock,
         showReceiptPreview: clearedSettings ? false : state.showReceiptPreview,
         showRecentSaleEdit: clearedSettings ? false : state.showRecentSaleEdit,
+        showShiftPeekKpis: clearedSettings ? true : state.showShiftPeekKpis,
         lowStockThresholdLiters: clearedSettings
             ? 0
             : state.lowStockThresholdLiters,
@@ -1166,6 +1176,24 @@ class SettingsNotifier extends Notifier<SettingsState> {
       );
       state = state.copyWith(
         errorMessage: 'Could not save the recent-sale edit preference. $error',
+      );
+    }
+  }
+
+  Future<void> setShowShiftPeekKpis(bool enabled) async {
+    try {
+      await _db.writeSetting(
+        DatabaseHelper.settingShowShiftPeekKpis,
+        enabled ? '1' : '0',
+      );
+      state = state.copyWith(showShiftPeekKpis: enabled);
+    } catch (error, stack) {
+      debugPrint(
+        'SettingsNotifier.setShowShiftPeekKpis failed: $error\n$stack',
+      );
+      state = state.copyWith(
+        errorMessage:
+            'Could not save the shift totals display preference. $error',
       );
     }
   }

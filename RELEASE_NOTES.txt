@@ -1,6 +1,47 @@
-FuelPoint Station OS  v1.0.0.29
+FuelPoint Station OS  v1.0.0.37
 Release notes
 Publisher: RetroSoft
+
+Update 1.0.37
+1. Parked fills can stay Pending until you set payment on the Sale banner
+2. End Shift and handover stay blocked while any sale has no payment method
+3. Pump LCD and tables cut rupee fractions instead of rounding up
+4. Shift Report Account table lists newest sales first with a Pend label
+
+Update 1.0.35
+1. Print and Confirm turn ready as soon as hang-up telemetry arrives
+2. A 0 L hang-up unlocks the unit with no sale or Confirm hold
+3. Sale LCD liters and rupees stay in step with each live pump frame
+4. Peak latch still protects final liters saved, printed, and confirmed
+
+Update 1.0.34
+1. FDX OK board-reset history by unit and on Shift Report PDF
+2. Thermal receipts print a clearer amount, liters, and rate block
+3. Pending Account settle keeps Cash, Udhaar, and Account in sync
+4. Settlement slips show separate customer and station thermal copies
+
+Update 1.0.33
+1. Preset fills lock at peak liters so hang-up cannot show a short count
+2. LCD, database, and receipts use the same latched liters and amount
+3. Console shows [Telemetry Latch] when trailing packets are ignored
+
+Update 1.0.32
+1. Pump LCD on Sale shows live liters and rupees with no rolling lag
+2. Unknown ESP status text no longer freezes liters while rupees update
+3. Open cash sale grows if more fuel pumps after a false hang-up
+4. ESP32 sends steadier liters and holds WiFi through short flickers
+
+Update 1.0.31
+1. Keypad stays locked after hang-up until you press Confirm
+2. Auto-save writes the real pumped liters when the LCD shows zero
+3. A new fill before Confirm starts the next sale on that unit
+4. Recent sales no longer clear if the database is briefly busy
+
+Update 1.0.30
+1. Direct Sale opens from the Sale screen header
+2. Settings can hide Current Shift volume and amount cards
+3. Shift Report Account sales list newest first
+4. Transfer proof capture shows a live preview before you save
 
 Update 1.0.29
 1. Print retries receipt capture so a blank snapshot does not fail

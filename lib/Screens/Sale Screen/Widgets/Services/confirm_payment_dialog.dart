@@ -8,6 +8,7 @@ import '../../../../features/customer/domain/customer_models.dart';
 import '../../../../features/customer/presentation/customer_providers.dart';
 import '../../../../features/station/domain/dispenser_models.dart';
 import '../../../../features/station/domain/fuel_precision.dart';
+import '../../../../features/station/domain/live_telemetry_apply.dart';
 import '../../../../features/station/domain/sale_fulfillment.dart';
 import 'sale_tender_panel.dart';
 import '../../../../features/station/presentation/station_providers.dart';
@@ -157,23 +158,30 @@ class _ConfirmPaymentSheetState extends ConsumerState<ConfirmPaymentSheet> {
 
   bool get _isVehicleValid => isVehicleRegistrationValid(_vehicle.text);
 
+  /// Confirm and Print stay off until the fill is finished and the form is valid.
   bool _canSubmit(DispenserUnit unit) {
-    if (_submitting || !unit.canConfirmPayment) {
-      return false;
-    }
-    if (!unit.isTestRun && !_isVehicleValid) {
-      return false;
-    }
-    if (!unit.isTestRun && !_tenderReady) {
-      return false;
-    }
-    return true;
+    return confirmActionEnabled(
+      submitting: _submitting,
+      hangupReady: unit.canConfirmPayment,
+      testRun: unit.isTestRun,
+      vehicleValid: _isVehicleValid,
+      tenderReady: _tenderReady,
+    );
+  }
+
+  /// Pending is allowed as soon as fueling stops. Vehicle and payment can wait.
+  bool _canPark(DispenserUnit unit) {
+    return !_submitting && unit.canConfirmPayment && !unit.isTestRun;
   }
 
   bool _canPreview(DispenserUnit unit) {
-    return !_submitting &&
-        unit.canConfirmPayment &&
-        (unit.isTestRun || (_isVehicleValid && _tenderReady));
+    return confirmActionEnabled(
+      submitting: _submitting,
+      hangupReady: unit.canConfirmPayment,
+      testRun: unit.isTestRun,
+      vehicleValid: _isVehicleValid,
+      tenderReady: _tenderReady,
+    );
   }
 
   bool get _tenderReady {
@@ -304,11 +312,7 @@ class _ConfirmPaymentSheetState extends ConsumerState<ConfirmPaymentSheet> {
             return;
           }
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                ReceiptCopy.printedSlipsMessage(draft),
-              ),
-            ),
+            SnackBar(content: Text(ReceiptCopy.printedSlipsMessage(draft))),
           );
         } catch (error, stack) {
           debugPrint('Unit print failed: $error\n$stack');
@@ -339,6 +343,64 @@ class _ConfirmPaymentSheetState extends ConsumerState<ConfirmPaymentSheet> {
     }
   }
 
+  /// Leaves the fill unpaid and frees the nozzle for the next car.
+  Future<void> _park() async {
+    _selectThisUnit();
+    final DispenserUnit unit = ref
+        .read(stationControllerProvider)
+        .unit(widget.unitId);
+    if (!_canPark(unit)) {
+      return;
+    }
+    _submitting = true;
+    if (mounted) {
+      setState(() {});
+    }
+    try {
+      final SaleTransaction? txn = await ref
+          .read(stationControllerProvider.notifier)
+          .parkPendingSale(unitId: widget.unitId);
+      if (!mounted) {
+        return;
+      }
+      if (txn == null) {
+        setState(() {
+          _submitting = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not leave this sale pending')),
+        );
+        return;
+      }
+      _customerId.clear();
+      _customer.clear();
+      _vehicle.clear();
+      _cashNow.clear();
+      _accountNow.clear();
+      setState(() {
+        _pill = SaleTenderPill.cash;
+        _rail = SaleAccountRail.bank;
+        _submitting = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Sale left pending. Set the payment when the customer decides.',
+          ),
+        ),
+      );
+    } catch (error, stack) {
+      debugPrint('Pending park failed: $error\n$stack');
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _submitting = false;
+      });
+    }
+  }
+
+  /// Writes the finished fill, unlocks the keypad, and clears the unit.
   Future<void> _confirm() async {
     _selectThisUnit();
     final DispenserUnit unit = ref
@@ -378,14 +440,10 @@ class _ConfirmPaymentSheetState extends ConsumerState<ConfirmPaymentSheet> {
         return;
       }
       if (txn == null) {
+        debugPrint('[Confirm] unit=${widget.unitId} did not finalize');
         setState(() {
           _submitting = false;
         });
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('This unit is no longer ready to clear'),
-          ),
-        );
         return;
       }
       final bool wasTest = txn.notes == 'TEST_METER';
@@ -462,85 +520,99 @@ class _ConfirmPaymentSheetState extends ConsumerState<ConfirmPaymentSheet> {
     final bool paymentReady = !_submitting && unit.canConfirmPayment;
     final bool printOn = paymentReady;
     final bool confirmOn = paymentReady;
+    final bool parkOn = _canPark(unit);
     return AnimatedSize(
-        duration: const Duration(milliseconds: 180),
-        curve: Curves.easeOutCubic,
-        alignment: Alignment.topCenter,
-        clipBehavior: Clip.none,
-        child: SaleTenderPanel(
-          pill: _pill,
-          rail: _rail,
-          enabled: !unit.isTestRun,
-          saleRupees: _saleRupees,
-          customerId: _customerId,
-          customerName: _customer,
-          cash: _cashNow,
-          account: _accountNow,
-          vehicle: _vehicle,
-          vehicleFocus: _vehicleFocus,
-          showVehicleHint:
-              !unit.isTestRun && unit.canConfirmPayment && !_isVehicleValid,
-          onFieldTap: _selectThisUnit,
-          onSplitChanged: _onSplitChanged,
-          onPill: (SaleTenderPill next) {
-            _selectThisUnit();
-            setState(() {
-              _applyPill(next);
-            });
-          },
-          onRail: (SaleAccountRail next) {
-            _selectThisUnit();
-            setState(() {
-              _rail = next;
-            });
-          },
-          header: unit.isTestRun
-              ? Text(
-                  'Test fill — stock and liters count. Not a sale. Cash unchanged.',
-                  style: TextStyle(
-                    fontFamily: 'Roboto',
-                    fontWeight: FontWeight.w500,
-                    fontSize: 10,
-                    height: 1.25,
-                    color: tokens.warn,
-                  ),
-                )
-              : null,
-          footer: SizedBox(
-            height: _kButtonHeight,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: <Widget>[
-                Expanded(
-                  child: _ActionChip(
-                    label: 'Print',
-                    icon: Icons.print_outlined,
-                    height: _kButtonHeight,
-                    background: printOn ? tokens.ink : tokens.card,
-                    foreground: printOn ? tokens.card : tokens.inkMuted,
-                    borderColor: printOn ? tokens.ink : tokens.line,
-                    onTap: _canPreview(unit) ? _preview : null,
-                  ),
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      clipBehavior: Clip.none,
+      child: SaleTenderPanel(
+        pill: _pill,
+        rail: _rail,
+        enabled: !unit.isTestRun,
+        saleRupees: _saleRupees,
+        customerId: _customerId,
+        customerName: _customer,
+        cash: _cashNow,
+        account: _accountNow,
+        vehicle: _vehicle,
+        vehicleFocus: _vehicleFocus,
+        showVehicleHint:
+            !unit.isTestRun && unit.canConfirmPayment && !_isVehicleValid,
+        onFieldTap: _selectThisUnit,
+        onSplitChanged: _onSplitChanged,
+        onPill: (SaleTenderPill next) {
+          _selectThisUnit();
+          setState(() {
+            _applyPill(next);
+          });
+        },
+        onRail: (SaleAccountRail next) {
+          _selectThisUnit();
+          setState(() {
+            _rail = next;
+          });
+        },
+        header: unit.isTestRun
+            ? Text(
+                'Test fill — stock and liters count. Not a sale. Cash unchanged.',
+                style: TextStyle(
+                  fontFamily: 'Roboto',
+                  fontWeight: FontWeight.w500,
+                  fontSize: 10,
+                  height: 1.25,
+                  color: tokens.warn,
                 ),
+              )
+            : null,
+        footer: SizedBox(
+          height: _kButtonHeight,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Expanded(
+                child: _ActionChip(
+                  label: 'Print',
+                  icon: Icons.print_outlined,
+                  height: _kButtonHeight,
+                  background: printOn ? tokens.ink : tokens.card,
+                  foreground: printOn ? tokens.card : tokens.inkMuted,
+                  borderColor: printOn ? tokens.ink : tokens.line,
+                  onTap: _canPreview(unit) ? _preview : null,
+                ),
+              ),
+              if (!unit.isTestRun) ...<Widget>[
                 const SizedBox(width: 8),
                 Expanded(
-                  child: waitingLook
-                      ? _WaitingChip(height: _kButtonHeight, tokens: tokens)
-                      : _ActionChip(
-                          label: actionLabel,
-                          icon: actionLabel == 'Confirm' ? Icons.check : null,
-                          height: _kButtonHeight,
-                          background: confirmOn ? tokens.coral : tokens.card,
-                          foreground: confirmOn ? tokens.card : tokens.inkMuted,
-                          borderColor: confirmOn ? tokens.coral : tokens.line,
-                          shadows: confirmOn ? _coralButtonShadow(tokens) : null,
-                          onTap: _canSubmit(unit) ? _confirm : null,
-                        ),
+                  child: _ActionChip(
+                    label: 'Pending',
+                    height: _kButtonHeight,
+                    background: parkOn ? tokens.warn : tokens.card,
+                    foreground: parkOn ? tokens.card : tokens.inkMuted,
+                    borderColor: parkOn ? tokens.warn : tokens.line,
+                    onTap: parkOn ? _park : null,
+                  ),
                 ),
               ],
-            ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: waitingLook
+                    ? _WaitingChip(height: _kButtonHeight, tokens: tokens)
+                    : _ActionChip(
+                        label: actionLabel,
+                        icon: actionLabel == 'Confirm' ? Icons.check : null,
+                        height: _kButtonHeight,
+                        background: confirmOn ? tokens.coral : tokens.card,
+                        foreground: confirmOn ? tokens.card : tokens.inkMuted,
+                        borderColor: confirmOn ? tokens.coral : tokens.line,
+                        shadows: confirmOn ? _coralButtonShadow(tokens) : null,
+                        onTap: _canSubmit(unit) ? _confirm : null,
+                      ),
+              ),
+            ],
           ),
         ),
+      ),
     );
   }
 }

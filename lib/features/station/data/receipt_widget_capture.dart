@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../providers/settings_provider.dart';
 import '../domain/receipt_footer_settings.dart';
+import 'windows_escpos_spooler.dart';
 
 /// Pins the receipt footer for an off-tree print snapshot.
 ///
@@ -32,11 +33,12 @@ class ReceiptPrintFooter extends InheritedWidget {
   }
 }
 
-/// Renders [child] off the live tree so print capture is not culled or shown.
+/// Renders [child] off the live tree at native 576-dot width (1.0 DPR)
+/// so the 1-bit head gets the layout with no extra scale step.
 Future<Uint8List> captureReceiptWidget({
   required BuildContext context,
   required Widget child,
-  double logicalWidth = 456,
+  double logicalWidth = WindowsEscPosSpooler.receiptLogicalWidth,
 }) async {
   if (!context.mounted) {
     throw StateError('Receipt preview is not on screen');
@@ -50,7 +52,11 @@ Future<Uint8List> captureReceiptWidget({
   final ui.FlutterView view = View.of(context);
   const double maxLogicalHeight = 2400;
   final Size logicalSize = Size(logicalWidth, maxLogicalHeight);
-  final double dpr = view.devicePixelRatio.clamp(1, 2);
+  // Native thermal dots (576×1.0), not the monitor DPR. Extra scale
+  // before the 1-bit pack was what made strokes look soft.
+  final double dpr = WindowsEscPosSpooler.textCapturePixelRatio(
+    logicalWidth: logicalWidth,
+  );
   final Size physicalSize = logicalSize * dpr;
 
   final Widget wrapped = ReceiptPrintFooter(
@@ -58,7 +64,11 @@ Future<Uint8List> captureReceiptWidget({
     child: InheritedTheme.captureAll(
       context,
       MediaQuery(
-        data: media.copyWith(size: logicalSize),
+        data: media.copyWith(
+          size: logicalSize,
+          devicePixelRatio: dpr,
+          textScaler: TextScaler.noScaling,
+        ),
         child: Theme(
           data: theme,
           child: Directionality(
@@ -124,16 +134,15 @@ Future<Uint8List> captureReceiptWidget({
     if (!boundary.hasSize || boundary.size.isEmpty || boundary.layer == null) {
       throw StateError('Receipt preview cannot be captured');
     }
-    final double ratio = boundary.size.height * dpr > 4096
-        ? (4096 / boundary.size.height).clamp(0.5, dpr)
-        : dpr;
     ui.Image image;
     try {
-      image = await boundary.toImage(pixelRatio: ratio);
+      image = await boundary.toImage(pixelRatio: dpr);
     } catch (error, stack) {
       debugPrint('Receipt capture retry: $error\n$stack');
       pipelineOwner.flushPaint();
-      image = await boundary.toImage(pixelRatio: 1);
+      image = await boundary.toImage(
+        pixelRatio: WindowsEscPosSpooler.thermalWidthDots / logicalWidth,
+      );
     }
     try {
       final ByteData? bytes = await image.toByteData(

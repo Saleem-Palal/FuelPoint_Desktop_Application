@@ -29,6 +29,7 @@ import '../../features/station/domain/rate_change_summary.dart';
 import '../../features/station/domain/sales_ledger_window.dart';
 import '../../features/station/presentation/ledger_providers.dart';
 import '../../features/station/presentation/station_providers.dart';
+import '../Sale Screen/Widgets/pending_payment_banner.dart';
 import '../Sale Screen/Widgets/Services/generate_receipt.dart';
 import '../Sale Screen/Widgets/Services/receipt_preview_widget.dart';
 import 'Widgets/edit_purchase_dialog.dart';
@@ -1944,7 +1945,6 @@ class _VirtualSalesTableState extends ConsumerState<_VirtualSalesTable> {
                   : _PaymentPill(
                       method: row.payment,
                       settled: row.udhaarSettled,
-                      pending: row.isAccountPending,
                     ),
             ),
             const SizedBox(width: 14),
@@ -2018,11 +2018,12 @@ class _VirtualSalesTableState extends ConsumerState<_VirtualSalesTable> {
                       onPrint: () {
                         unawaited(_reprint(context, ref, row));
                       },
-                      onEdit: row.isAccountPending
-                          ? null
-                          : () {
-                              unawaited(_editSale(context, ref, row));
-                            },
+                      onEdit: () {
+                        unawaited(_editSale(context, ref, row));
+                      },
+                      editTooltip: row.isPaymentPending
+                          ? 'Set payment'
+                          : 'Edit',
                     ),
             ),
           ],
@@ -2181,10 +2182,15 @@ class _CustomerCell extends StatelessWidget {
 }
 
 class _RowActions extends StatelessWidget {
-  const _RowActions({required this.onPrint, required this.onEdit});
+  const _RowActions({
+    required this.onPrint,
+    required this.onEdit,
+    this.editTooltip = 'Edit',
+  });
 
   final VoidCallback onPrint;
   final VoidCallback? onEdit;
+  final String editTooltip;
 
   @override
   Widget build(BuildContext context) {
@@ -2200,7 +2206,7 @@ class _RowActions extends StatelessWidget {
         ),
         if (onEdit != null)
           _ActionIcon(
-            tooltip: 'Edit',
+            tooltip: editTooltip,
             icon: Icons.edit_outlined,
             color: tokens.inkMuted,
             onPressed: onEdit ?? () {},
@@ -2265,7 +2271,7 @@ class _PaymentPill extends StatelessWidget {
     }
     late final Color fg;
     late final Color bg;
-    if (pending) {
+    if (pending || method == PaymentMethod.pending) {
       fg = tokens.warn;
       bg = tokens.warn.withValues(alpha: 0.12);
     } else {
@@ -2280,10 +2286,15 @@ class _PaymentPill extends StatelessWidget {
         case PaymentMethod.easyPaisa:
           fg = tokens.coralPressed;
           bg = tokens.coral.withValues(alpha: 0.14);
+        case PaymentMethod.pending:
+          fg = tokens.warn;
+          bg = tokens.warn.withValues(alpha: 0.12);
       }
     }
     return DsStatusPill(
-      label: pending
+      label: method == PaymentMethod.pending
+          ? 'PENDING'
+          : pending
           ? '${method.ledgerPill} · PENDING'
           : method == PaymentMethod.udhaar && settled
           ? 'UDHAAR · SETTLED'
@@ -2340,7 +2351,14 @@ Future<void> _editSale(
   WidgetRef ref,
   SaleTransaction row,
 ) async {
-  if (row.isAccountPending) {
+  if (row.isPaymentPending) {
+    final bool saved = await showSetPendingPaymentDialog(context, row);
+    if (!context.mounted || !saved) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('${formatLedgerToken(row.tokenNo)} updated')),
+    );
     return;
   }
   final bool? saved = await showDialog<bool>(
@@ -2401,6 +2419,9 @@ class _EditSaleDialogState extends ConsumerState<EditSaleDialog> {
       case PaymentMethod.easyPaisa:
         _pill = SaleTenderPill.account;
         _rail = SaleAccountRail.easyPaisa;
+      case PaymentMethod.pending:
+        _pill = SaleTenderPill.cash;
+        _rail = SaleAccountRail.bank;
     }
     if (_pill != SaleTenderPill.cash) {
       final int cash = roundRupees(widget.txn.cashAmount);

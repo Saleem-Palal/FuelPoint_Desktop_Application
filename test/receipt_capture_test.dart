@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:fuel_dispenser/Screens/Sale Screen/Widgets/Services/receipt_preview_widget.dart';
 import 'package:fuel_dispenser/features/station/data/receipt_widget_capture.dart';
+import 'package:fuel_dispenser/features/station/data/windows_escpos_spooler.dart';
 import 'package:fuel_dispenser/features/station/domain/dispenser_models.dart';
 
 void main() {
@@ -49,5 +51,16 @@ void main() {
     expect(bytes, isNotNull);
     expect(bytes!.length, greaterThan(500));
     expect(bytes.take(8).toList(), <int>[137, 80, 78, 71, 13, 10, 26, 10]);
+    await tester.runAsync(() async {
+      final ui.Codec codec = await ui.instantiateImageCodec(bytes);
+      final ui.FrameInfo frame = await codec.getNextFrame();
+      expect(
+        frame.image.width,
+        WindowsEscPosSpooler.thermalWidthDots *
+            WindowsEscPosSpooler.textCaptureScale,
+      );
+      frame.image.dispose();
+      codec.dispose();
+    });
   });
 }

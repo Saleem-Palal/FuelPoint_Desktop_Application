@@ -13,10 +13,10 @@ import 'shift_close_warning_dialog.dart';
 Future<void> promptManualEndShift(BuildContext context, WidgetRef ref) async {
   final ShiftWorkspaceState workspace = ref.read(shiftWorkspaceProvider);
   if (!workspace.canEndShift) {
-    if (workspace.hasUnconfirmedAccount && context.mounted) {
+    if (workspace.hasUnassignedPayment && context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(ShiftLifecycleGuard.pendingAccountBlockedMessage()),
+          content: Text(ShiftLifecycleGuard.pendingPaymentBlockedMessage()),
         ),
       );
     } else if (workspace.pendingReconciliation != null && context.mounted) {
@@ -32,11 +32,11 @@ Future<void> promptManualEndShift(BuildContext context, WidgetRef ref) async {
   if (shift == null) {
     return;
   }
-  if (workspace.hasUnconfirmedAccount) {
+  if (workspace.hasUnassignedPayment) {
     if (context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(ShiftLifecycleGuard.pendingAccountBlockedMessage()),
+          content: Text(ShiftLifecycleGuard.pendingPaymentBlockedMessage()),
         ),
       );
     }
@@ -99,10 +99,10 @@ Future<void> promptManualEndShift(BuildContext context, WidgetRef ref) async {
       );
       return;
     }
-    if (result.outcome == HandoverOutcome.pendingAccount) {
+    if (result.outcome == HandoverOutcome.pendingPayment) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(ShiftLifecycleGuard.pendingAccountBlockedMessage()),
+          content: Text(ShiftLifecycleGuard.pendingPaymentBlockedMessage()),
         ),
       );
       return;
@@ -139,8 +139,8 @@ Future<bool> promptForceCloseShift(BuildContext context, WidgetRef ref) async {
   if (shift == null) {
     return true;
   }
-  final String pendingNote = workspace.hasUnconfirmedAccount
-      ? ' Unconfirmed account transfers are still waiting on the Sale screen.'
+  final String pendingNote = workspace.hasUnassignedPayment
+      ? ' Some sales still have no payment method.'
       : '';
   final OperatorCredential? auth = await showOperatorPinDialog(
     context,
@@ -247,5 +247,12 @@ Future<void> promptUnverifiedShift(BuildContext context, WidgetRef ref) async {
       const SnackBar(content: Text('PIN does not match the on-duty operator.')),
     );
     return promptUnverifiedShift(context, ref);
+  }
+  if (result.outcome == HandoverOutcome.pendingPayment) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(ShiftLifecycleGuard.pendingPaymentBlockedMessage()),
+      ),
+    );
   }
 }

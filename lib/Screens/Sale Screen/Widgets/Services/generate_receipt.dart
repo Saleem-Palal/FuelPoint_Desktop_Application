@@ -49,6 +49,7 @@ class ReceiptCopy {
         break;
       case PaymentMethod.cash:
       case PaymentMethod.udhaar:
+      case PaymentMethod.pending:
         return const <String>[];
     }
     switch (kind) {
@@ -79,6 +80,7 @@ class ReceiptCopy {
       case PaymentMethod.udhaar:
         return false;
       case PaymentMethod.cash:
+      case PaymentMethod.pending:
         return true;
     }
   }
@@ -93,6 +95,7 @@ class ReceiptCopy {
         return 'Receipt sent to printer';
     }
   }
+
   static const String secondCopyBanner = 'SECOND COPY';
   static const String editedCopyBanner = 'EDITED COPY';
   static const String recoveredBanner = 'RECOVERED TRANSACTION';
@@ -277,8 +280,10 @@ class ReceiptGenerator {
   /// Snapshot of the on-screen [ThermalReceiptView] — same fonts and layout.
   Future<Uint8List> capturePreview(
     GlobalKey previewKey, {
-    double pixelRatio = 3,
+    double? pixelRatio,
   }) async {
+    final double ratio =
+        pixelRatio ?? WindowsEscPosSpooler.textCapturePixelRatio();
     Object? lastError;
     for (int attempt = 0; attempt < 5; attempt++) {
       await WidgetsBinding.instance.endOfFrame;
@@ -302,7 +307,7 @@ class ReceiptGenerator {
         continue;
       }
       try {
-        final ui.Image image = await box.toImage(pixelRatio: pixelRatio);
+        final ui.Image image = await box.toImage(pixelRatio: ratio);
         try {
           final ByteData? bytes = await image.toByteData(
             format: ui.ImageByteFormat.png,
@@ -335,17 +340,21 @@ class ReceiptGenerator {
       }
       final Uint8List bytes = await file.readAsBytes();
       final ui.Codec codec = await ui.instantiateImageCodec(bytes);
-      final ui.FrameInfo frame = await codec.getNextFrame();
       try {
-        final ByteData? png = await frame.image.toByteData(
-          format: ui.ImageByteFormat.png,
-        );
-        if (png == null) {
-          return null;
+        final ui.FrameInfo frame = await codec.getNextFrame();
+        try {
+          final ByteData? png = await frame.image.toByteData(
+            format: ui.ImageByteFormat.png,
+          );
+          if (png == null) {
+            return null;
+          }
+          return png.buffer.asUint8List();
+        } finally {
+          frame.image.dispose();
         }
-        return png.buffer.asUint8List();
       } finally {
-        frame.image.dispose();
+        codec.dispose();
       }
     } catch (error, stack) {
       debugPrint('Screenshot page skipped: $error\n$stack');

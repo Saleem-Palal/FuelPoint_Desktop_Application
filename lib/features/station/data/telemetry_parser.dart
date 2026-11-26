@@ -6,6 +6,7 @@ class TelemetryParser {
   static const int minUnitId = 1;
   static const int maxUnitId = 5;
 
+  /// Integer hundredths from the ESP, applied as soon as the JSON parses.
   DispenserTelemetry? tryParse(String chunk, {int fallbackUnit = 0}) {
     final String trimmed = chunk.trim();
     if (trimmed.isEmpty) {
@@ -34,6 +35,9 @@ class TelemetryParser {
         return null;
       }
       final Object? statusRaw = tel['status'] ?? map['status'];
+      final DispenserRunState? parsedStatus = tryDispenserStatusFromWire(
+        statusRaw?.toString(),
+      );
       return DispenserTelemetry(
         unitId: unitId,
         amountPkr: _asHundredths(
@@ -52,7 +56,8 @@ class TelemetryParser {
           tel['meter'] ?? tel['total_meter'] ?? map['meter'],
           tel['meter_cents'] ?? map['meter_cents'],
         ),
-        status: dispenserStatusFromWire(statusRaw?.toString()),
+        status: parsedStatus ?? DispenserRunState.idle,
+        statusKnown: parsedStatus != null,
         keypadLocked:
             flags['keypad_locked'] == true || map['keypad_locked'] == true,
         rssiDbm: system.containsKey('wifi_rssi')
@@ -83,28 +88,8 @@ class TelemetryParser {
     return int.tryParse(value?.toString() ?? '') ?? 0;
   }
 
-  double _asDouble(Object? value) {
-    if (value is double) {
-      return value;
-    }
-    if (value is num) {
-      return value.toDouble();
-    }
-    return double.tryParse(value?.toString() ?? '') ?? 0;
-  }
-
-  /// Prefer integer hundredths from the ESP so 6618.50 never becomes 6619.
+  /// Integer hundredths from the ESP, then ÷ 100. Extra decimal digits are chopped.
   double _asHundredths(Object? value, Object? cents) {
-    if (cents is int) {
-      return cents / 100.0;
-    }
-    if (cents is num) {
-      return cents.toInt() / 100.0;
-    }
-    final int? parsedCents = int.tryParse('${cents ?? ''}'.trim());
-    if (parsedCents != null) {
-      return parsedCents / 100.0;
-    }
-    return _asDouble(value);
+    return espRegisterHundredths(value, cents);
   }
 }

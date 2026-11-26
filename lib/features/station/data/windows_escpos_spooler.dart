@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
@@ -24,12 +25,26 @@ class WindowsEscPosSpooler {
   static const int _dots58mm = 384;
   static const int _maxRasterRows = 1200;
 
+  /// Receipt layout width in logical pixels — one pixel per 80mm thermal dot.
+  static const double receiptLogicalWidth = 576;
+
+  /// Native 1:1 capture. Resampling before the 1-bit head made strokes soft.
+  static const int textCaptureScale = 1;
+
   /// 80mm until a paper-width setting exists.
   static int paperWidthDots({bool mm58 = false}) {
     return mm58 ? _dots58mm : _dots80mm;
   }
 
   static int get thermalWidthDots => paperWidthDots();
+
+  /// Pixel ratio for an off-tree snapshot. 576 layout at 1.0 is 576 dots.
+  static double textCapturePixelRatio({
+    double logicalWidth = receiptLogicalWidth,
+  }) {
+    final double width = logicalWidth <= 0 ? receiptLogicalWidth : logicalWidth;
+    return thermalWidthDots * textCaptureScale / width;
+  }
 
   _Winspool? _api;
 
@@ -113,9 +128,7 @@ class WindowsEscPosSpooler {
     Uint8List png, {
     ThermalBitMode mode = ThermalBitMode.text,
   }) async {
-    return mergeEscPosSlip(
-      receiptBody: await _rasterFromPng(png, mode: mode),
-    );
+    return mergeEscPosSlip(receiptBody: await _rasterFromPng(png, mode: mode));
   }
 
   Future<Uint8List> _escPosFromProofJpeg(String path) async {
@@ -131,50 +144,161 @@ class WindowsEscPosSpooler {
     return mergeEscPosSlip(receiptBody: body);
   }
 
+  /// Turns a PNG into ESC/POS raster. Text slips stay sharp; photos may
+  /// still use a smooth scale because they already carry dithered grain.
   Future<Uint8List> _rasterFromPng(
     Uint8List png, {
     ThermalBitMode mode = ThermalBitMode.text,
   }) async {
+    if (mode == ThermalBitMode.text) {
+      final ({Uint8List rgba, int width, int height}) decoded =
+          await rgbaFromReceiptPng(png);
+      final ({Uint8List rgba, int width, int height}) sharp =
+          sharpRgbaToThermalWidth(
+            decoded.rgba,
+            decoded.width,
+            decoded.height,
+            thermalWidthDots,
+          );
+      return packEscPosRaster(
+        sharp.rgba,
+        sharp.width,
+        sharp.height,
+        mode: mode,
+      );
+    }
     final ui.Codec codec = await ui.instantiateImageCodec(png);
+    try {
+      final ui.FrameInfo frame = await codec.getNextFrame();
+      final ui.Image src = frame.image;
+      try {
+        if (src.width <= 0 || src.height <= 0) {
+          throw StateError('Receipt snapshot is empty');
+        }
+        final int destW = thermalWidthDots;
+        final int destH = (src.height * destW / src.width).round().clamp(
+          1,
+          8000,
+        );
+        final ui.PictureRecorder recorder = ui.PictureRecorder();
+        final ui.Canvas canvas = ui.Canvas(recorder);
+        canvas.drawImageRect(
+          src,
+          ui.Rect.fromLTWH(0, 0, src.width.toDouble(), src.height.toDouble()),
+          ui.Rect.fromLTWH(0, 0, destW.toDouble(), destH.toDouble()),
+          ui.Paint()..filterQuality = ui.FilterQuality.medium,
+        );
+        final ui.Picture picture = recorder.endRecording();
+        final ui.Image scaled = await picture.toImage(destW, destH);
+        picture.dispose();
+        try {
+          final ByteData? scaledRgba = await scaled.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          );
+          if (scaledRgba == null) {
+            throw StateError('Receipt raster failed');
+          }
+          return packEscPosRaster(
+            scaledRgba.buffer.asUint8List(),
+            destW,
+            destH,
+            mode: mode,
+          );
+        } finally {
+          scaled.dispose();
+        }
+      } finally {
+        src.dispose();
+      }
+    } finally {
+      codec.dispose();
+    }
+  }
+}
+
+/// Same PNG decode the ESC/POS packer uses, so preview bits match the head.
+Future<({Uint8List rgba, int width, int height})> rgbaFromReceiptPng(
+  Uint8List png,
+) async {
+  final ui.Codec codec = await ui.instantiateImageCodec(png);
+  try {
     final ui.FrameInfo frame = await codec.getNextFrame();
     final ui.Image src = frame.image;
     try {
       if (src.width <= 0 || src.height <= 0) {
         throw StateError('Receipt snapshot is empty');
       }
-      final int destW = thermalWidthDots;
-      final int destH = (src.height * destW / src.width).round().clamp(1, 8000);
-      final ui.PictureRecorder recorder = ui.PictureRecorder();
-      final ui.Canvas canvas = ui.Canvas(recorder);
-      canvas.drawImageRect(
-        src,
-        ui.Rect.fromLTWH(0, 0, src.width.toDouble(), src.height.toDouble()),
-        ui.Rect.fromLTWH(0, 0, destW.toDouble(), destH.toDouble()),
-        ui.Paint()..filterQuality = ui.FilterQuality.high,
+      final ByteData? rgba = await src.toByteData(
+        format: ui.ImageByteFormat.rawRgba,
       );
-      final ui.Picture picture = recorder.endRecording();
-      final ui.Image scaled = await picture.toImage(destW, destH);
-      picture.dispose();
-      try {
-        final ByteData? rgba = await scaled.toByteData(
-          format: ui.ImageByteFormat.rawRgba,
-        );
-        if (rgba == null) {
-          throw StateError('Receipt raster failed');
-        }
-        return packEscPosRaster(
-          rgba.buffer.asUint8List(),
-          destW,
-          destH,
-          mode: mode,
-        );
-      } finally {
-        scaled.dispose();
+      if (rgba == null) {
+        throw StateError('Receipt raster failed');
       }
+      return (
+        rgba: Uint8List.fromList(rgba.buffer.asUint8List()),
+        width: src.width,
+        height: src.height,
+      );
     } finally {
       src.dispose();
     }
+  } finally {
+    codec.dispose();
   }
+}
+
+/// 576-dot 1-bit simulator image from a captured receipt PNG.
+Future<ui.Image> thermalSimulatorImageFromPng(Uint8List png) async {
+  final ({Uint8List rgba, int width, int height}) decoded =
+      await rgbaFromReceiptPng(png);
+  final ({Uint8List rgba, int width, int height}) sharp =
+      sharpRgbaToThermalWidth(
+        decoded.rgba,
+        decoded.width,
+        decoded.height,
+        WindowsEscPosSpooler.thermalWidthDots,
+      );
+  final List<int> bits = rgbaToThermalBits(
+    sharp.rgba,
+    sharp.width,
+    sharp.height,
+  );
+  return thermalBitsToUiImage(bits, sharp.width, sharp.height);
+}
+
+/// Paints thermal bits as cream paper and near-black ink for the desktop simulator.
+Future<ui.Image> thermalBitsToUiImage(
+  List<int> bits,
+  int width,
+  int height, {
+  ThermalPaperTint tint = ThermalPaperTint.receipt,
+}) {
+  final Uint8List rgba = Uint8List(width * height * 4);
+  final int ink = tint.inkRgb;
+  final int paper = tint.paperRgb;
+  final int inkR = (ink >> 16) & 0xFF;
+  final int inkG = (ink >> 8) & 0xFF;
+  final int inkB = ink & 0xFF;
+  final int paperR = (paper >> 16) & 0xFF;
+  final int paperG = (paper >> 8) & 0xFF;
+  final int paperB = paper & 0xFF;
+  for (int i = 0; i < bits.length; i++) {
+    final int p = i * 4;
+    final bool dot = bits[i] == 1;
+    rgba[p] = dot ? inkR : paperR;
+    rgba[p + 1] = dot ? inkG : paperG;
+    rgba[p + 2] = dot ? inkB : paperB;
+    rgba[p + 3] = 255;
+  }
+  final Completer<ui.Image> done = Completer<ui.Image>();
+  ui.decodeImageFromPixels(
+    rgba,
+    width,
+    height,
+    ui.PixelFormat.rgba8888,
+    done.complete,
+  );
+  return done.future;
 }
 
 Uint8List mergeEscPosSlip({

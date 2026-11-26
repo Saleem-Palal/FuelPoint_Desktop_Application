@@ -28,7 +28,8 @@ class StationNetDefaults {
   static const Duration heartbeat = Duration(milliseconds: 3000);
   static const Duration serialStall = Duration(milliseconds: 1500);
   static const Duration connectTimeout = Duration(seconds: 4);
-  static const Duration offlineDebounce = Duration(seconds: 4);
+  /// How long a dead unit socket stays quiet before Sale shows that ESP offline.
+  static const Duration offlineDebounce = Duration(seconds: 5);
   static const String officeSsid = 'System';
   static const String gatewayHost = '192.168.0.110';
 
@@ -147,6 +148,10 @@ class DispenserSocketManager {
     };
   }
 
+  /// Hands one WebSocket text frame to the LCD path in this same call.
+  ///
+  /// Telemetry is not queued behind a debounce timer. Disconnect banners
+  /// still wait out a short network drop so a flicker does not look offline.
   void _accept(String piece, {int fallbackUnit = 0}) {
     if (_disposed) {
       return;

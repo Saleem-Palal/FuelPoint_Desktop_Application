@@ -164,10 +164,10 @@ class _ShiftIncomingAuthDialogState extends State<ShiftIncomingAuthDialog> {
       });
       return;
     }
-    if (result.outcome == HandoverOutcome.pendingAccount) {
+    if (result.outcome == HandoverOutcome.pendingPayment) {
       setState(() {
         _busy = false;
-        _pinError = ShiftLifecycleGuard.pendingAccountBlockedMessage();
+        _pinError = ShiftLifecycleGuard.pendingPaymentBlockedMessage();
       });
       return;
     }
@@ -571,9 +571,7 @@ class _ShiftReconciliationOverlayState
       ),
     );
     final double? actual = _actualCashOf();
-    final double? variance = actual == null
-        ? null
-        : actual - expectedCash;
+    final double? variance = actual == null ? null : actual - expectedCash;
     final Color varianceColor = variance == null
         ? tokens.inkMuted
         : variance < 0

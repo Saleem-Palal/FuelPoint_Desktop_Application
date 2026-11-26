@@ -12,7 +12,7 @@ enum DispenserRunState {
   litersPreset,
 }
 
-enum PaymentMethod { cash, udhaar, bankAccount, easyPaisa }
+enum PaymentMethod { cash, udhaar, bankAccount, easyPaisa, pending }
 
 extension PaymentMethodX on PaymentMethod {
   String get label {
@@ -25,6 +25,8 @@ extension PaymentMethodX on PaymentMethod {
         return 'Bank Account';
       case PaymentMethod.easyPaisa:
         return 'EasyPaisa';
+      case PaymentMethod.pending:
+        return 'Pending';
     }
   }
 
@@ -38,6 +40,8 @@ extension PaymentMethodX on PaymentMethod {
       case PaymentMethod.bankAccount:
       case PaymentMethod.easyPaisa:
         return 'BANK / DIGITAL';
+      case PaymentMethod.pending:
+        return 'PENDING';
     }
   }
 
@@ -49,6 +53,7 @@ extension PaymentMethodX on PaymentMethod {
       case PaymentMethod.easyPaisa:
         return true;
       case PaymentMethod.cash:
+      case PaymentMethod.pending:
         return false;
     }
   }
@@ -61,6 +66,7 @@ extension PaymentMethodX on PaymentMethod {
       case PaymentMethod.udhaar:
         return true;
       case PaymentMethod.cash:
+      case PaymentMethod.pending:
         return false;
     }
   }
@@ -145,7 +151,78 @@ resolveAccountSplit({
         cashAmount: cash.toDouble(),
         accountAmount: (sale - cash).toDouble(),
       );
+    case PaymentMethod.pending:
+      return (payment: PaymentMethod.pending, cashAmount: 0, accountAmount: 0);
   }
+}
+
+/// Confirm / Update on a waiting Udhaar sale. Cash, Udhaar, and Account are
+/// the three slices of the ticket. An empty Udhaar slice is not charged to
+/// the customer, and the ticket becomes an Account sale (or cash if nothing
+/// is left on account).
+({
+  PaymentMethod payment,
+  double cashAmount,
+  double accountAmount,
+  double udhaarAmount,
+})
+resolveUdhaarPendingConfirm({
+  required double saleAmount,
+  required double cashAmount,
+  required double udhaarAmount,
+  required double accountAmount,
+}) {
+  final int sale = roundRupees(saleAmount);
+  int cash = roundRupees(cashAmount);
+  int udhaar = roundRupees(udhaarAmount);
+  int account = roundRupees(accountAmount);
+  if (cash < 0) {
+    cash = 0;
+  }
+  if (udhaar < 0) {
+    udhaar = 0;
+  }
+  if (account < 0) {
+    account = 0;
+  }
+  if (cash > sale) {
+    cash = sale;
+  }
+  if (udhaar <= 0) {
+    if (account > sale && cash == 0) {
+      return (
+        payment: PaymentMethod.bankAccount,
+        cashAmount: 0,
+        accountAmount: account.toDouble(),
+        udhaarAmount: 0,
+      );
+    }
+    final int credited = sale - cash;
+    if (credited <= 0) {
+      return (
+        payment: PaymentMethod.cash,
+        cashAmount: sale.toDouble(),
+        accountAmount: 0,
+        udhaarAmount: 0,
+      );
+    }
+    return (
+      payment: PaymentMethod.bankAccount,
+      cashAmount: cash.toDouble(),
+      accountAmount: credited.toDouble(),
+      udhaarAmount: 0,
+    );
+  }
+  if (cash + udhaar > sale) {
+    udhaar = sale - cash;
+  }
+  final int accountDue = sale - cash - udhaar;
+  return (
+    payment: PaymentMethod.udhaar,
+    cashAmount: cash.toDouble(),
+    accountAmount: (accountDue < 0 ? 0 : accountDue).toDouble(),
+    udhaarAmount: udhaar.toDouble(),
+  );
 }
 
 /// Confirm / Update on a waiting account sale. Cash above the ticket is cut
@@ -179,7 +256,9 @@ resolvePendingAccountConfirm({
   );
 }
 
-/// Account remainder stays uncredited until bank Confirm / Update.
+/// Saves Cash, Udhaar, and Account on the sale itself.
+///
+/// Account money is credited now. It does not wait on a second bank-proof list.
 ({double cashAmount, double accountAmount, double pendingAccountAmount})
 accountPersistSplit({
   required PaymentMethod payment,
@@ -189,28 +268,22 @@ accountPersistSplit({
   switch (payment) {
     case PaymentMethod.bankAccount:
     case PaymentMethod.easyPaisa:
-      return (
-        cashAmount: cashAmount,
-        accountAmount: 0,
-        pendingAccountAmount: accountAmount,
-      );
     case PaymentMethod.udhaar:
-      return (
-        cashAmount: cashAmount,
-        accountAmount: 0,
-        pendingAccountAmount: accountAmount,
-      );
     case PaymentMethod.cash:
       return (
         cashAmount: cashAmount,
         accountAmount: accountAmount,
         pendingAccountAmount: 0,
       );
+    case PaymentMethod.pending:
+      return (cashAmount: 0, accountAmount: 0, pendingAccountAmount: 0);
   }
 }
 
-/// Edit save: a changed Account slice on Bank / EasyPaisa / Udhaar waits
-/// in pending so proof can be added. Unchanged credited Account stays put.
+/// Edit save keeps the Account slice on the sale.
+///
+/// A changed amount is credited immediately. Proof is added only when the
+/// operator asks for it.
 ({
   double cashAmount,
   double accountAmount,
@@ -223,11 +296,7 @@ editedAccountPersistSplit({
   required double cashAmount,
   required double accountAmount,
 }) {
-  final ({
-    double cashAmount,
-    double accountAmount,
-    double pendingAccountAmount,
-  })
+  final ({double cashAmount, double accountAmount, double pendingAccountAmount})
   held = accountPersistSplit(
     payment: payment,
     cashAmount: cashAmount,
@@ -278,7 +347,7 @@ String _tenderCustomerName(String raw) {
   return trimmed.isEmpty ? 'Walk-in' : trimmed;
 }
 
-/// True when Confirm should rewrite the hang-up cash row (payment, split,
+/// True when Confirm should rewrite the hang-up row (payment, split,
 /// customer, or vehicle changed).
 bool saleTenderNeedsUpdate({
   required SaleTransaction saved,
@@ -313,8 +382,15 @@ bool saleTenderNeedsUpdate({
       _tenderCustomerName(customerName);
 }
 
-DispenserRunState dispenserStatusFromWire(String? raw) {
+/// Null when the wire status is missing or not a known token.
+///
+/// `-` and other garbage must not look like a hang-up. Treating them as idle
+/// froze liters while amount and rate kept updating.
+DispenserRunState? tryDispenserStatusFromWire(String? raw) {
   final String key = (raw ?? '').trim().toUpperCase();
+  if (key.isEmpty || key == '-') {
+    return null;
+  }
   if (key.contains('PUMP') || key == 'DISPENSING' || key == 'ACTIVE') {
     return DispenserRunState.dispensing;
   }
@@ -341,8 +417,12 @@ DispenserRunState dispenserStatusFromWire(String? raw) {
     case 'ONLINE':
       return DispenserRunState.idle;
     default:
-      return DispenserRunState.idle;
+      return null;
   }
+}
+
+DispenserRunState dispenserStatusFromWire(String? raw) {
+  return tryDispenserStatusFromWire(raw) ?? DispenserRunState.idle;
 }
 
 class DispenserUnit {
@@ -484,6 +564,7 @@ class DispenserTelemetry {
     this.espToBoardLink,
     this.pendingTxCount,
     this.product = '',
+    this.statusKnown = true,
   });
 
   final int unitId;
@@ -505,6 +586,9 @@ class DispenserTelemetry {
   final int? pendingTxCount;
   final String product;
 
+  /// False when the status text was missing or not a known token.
+  final bool statusKnown;
+
   int get encoderPulses => pulseCount ?? meterCount.round();
 
   bool get isNoSaleCmd {
@@ -520,6 +604,118 @@ double dispenserCycleLiters({
   required double packetLiters,
 }) {
   return lastPumpingLiters ?? packetLiters;
+}
+
+/// A nozzle that has fallen back under 1 L is a new fill.
+///
+/// 30 L followed by 29.7 L is still the same fill. 30 L followed by 0.2 L
+/// is the next customer.
+bool isLitersResetForNewFill({
+  required double packetLiters,
+  required double previousLiters,
+}) {
+  if (previousLiters.abs() < DispenserUnit.zeroVolumeEpsilon) {
+    return false;
+  }
+  return packetLiters.abs() < 1;
+}
+
+/// True when these liters, at this rate, are the same sale as the rupees.
+///
+/// Rs 228,750 at 305.00 is 750.00 L. A frame that says 770.00 L beside those
+/// rupees is a bad reading and must not be saved.
+bool saleLitersMatchAmount({
+  required double liters,
+  required double amountPkr,
+  required double rate,
+}) {
+  if (liters.abs() < DispenserUnit.zeroVolumeEpsilon &&
+      amountPkr.abs() < DispenserUnit.zeroVolumeEpsilon) {
+    return true;
+  }
+  if (rate.abs() < DispenserUnit.zeroVolumeEpsilon) {
+    return false;
+  }
+  final int expected = roundRupees(liters * rate);
+  final int stated = roundRupees(amountPkr);
+  return (expected - stated).abs() <= 1;
+}
+
+/// Highest liters seen this fill. Preset hang-ups can send a lower frame after the peak.
+double bumpCyclePeakLiters(double? peak, double sample) {
+  if (sample.abs() < DispenserUnit.zeroVolumeEpsilon) {
+    return peak ?? sample;
+  }
+  if (peak == null || sample > peak + DispenserUnit.zeroVolumeEpsilon) {
+    return sample;
+  }
+  return peak;
+}
+
+/// Highest rupees seen this fill, paired with [bumpCyclePeakLiters].
+double bumpCyclePeakAmount(double? peak, double sample) {
+  if (sample.abs() < DispenserUnit.zeroVolumeEpsilon) {
+    return peak ?? sample;
+  }
+  if (peak == null || sample > peak + DispenserUnit.zeroVolumeEpsilon) {
+    return sample;
+  }
+  return peak;
+}
+
+/// Locked sale totals after hang-up. They never drop below the honest peak.
+///
+/// A frame whose liters do not match its rupees cannot raise the saved sale.
+({double liters, double amountPkr}) latchDispenserCycleTotals({
+  required double? peakLiters,
+  required double? peakAmountPkr,
+  required double? lastPumpingLiters,
+  required double packetLiters,
+  required double packetAmountPkr,
+  required double previousLiters,
+  required double previousAmountPkr,
+  required double rate,
+}) {
+  final bool packetTrusted = saleLitersMatchAmount(
+    liters: packetLiters,
+    amountPkr: packetAmountPkr,
+    rate: rate,
+  );
+  final bool previousTrusted = saleLitersMatchAmount(
+    liters: previousLiters,
+    amountPkr: previousAmountPkr,
+    rate: rate,
+  );
+  final double trustedPacketLiters = packetTrusted ? packetLiters : 0;
+  final double trustedPacketAmount = packetTrusted ? packetAmountPkr : 0;
+  final double trustedPreviousLiters = previousTrusted ? previousLiters : 0;
+  double liters = dispenserCycleLiters(
+    lastPumpingLiters: lastPumpingLiters,
+    packetLiters: trustedPacketLiters.abs() >= DispenserUnit.zeroVolumeEpsilon
+        ? trustedPacketLiters
+        : trustedPreviousLiters,
+  );
+  if (packetTrusted) {
+    liters = bumpCyclePeakLiters(liters, trustedPacketLiters);
+  }
+  liters = bumpCyclePeakLiters(peakLiters, liters);
+  if (previousTrusted) {
+    liters = bumpCyclePeakLiters(liters, previousLiters);
+  }
+
+  double amountPkr =
+      trustedPacketAmount.abs() >= DispenserUnit.zeroVolumeEpsilon
+      ? trustedPacketAmount
+      : previousAmountPkr.abs() >= DispenserUnit.zeroVolumeEpsilon
+      ? previousAmountPkr
+      : liters * rate;
+  amountPkr = bumpCyclePeakAmount(peakAmountPkr, amountPkr);
+  amountPkr = bumpCyclePeakAmount(amountPkr, previousAmountPkr);
+  if (amountPkr.abs() < DispenserUnit.zeroVolumeEpsilon &&
+      liters.abs() >= DispenserUnit.zeroVolumeEpsilon) {
+    amountPkr = liters * rate;
+  }
+  return (liters: liters, amountPkr: amountPkr);
 }
 
 bool isNullHangupCycle({
@@ -599,17 +795,66 @@ class PendingEspSale {
 }
 
 double _espHundredths(Object? value, Object? cents) {
+  return espRegisterHundredths(value, cents);
+}
+
+/// Pump register as integer hundredths, then ÷ 100.
+///
+/// Prefers `liter_cents`, `amount_cents`, `rate_cents`, and `meter_cents`.
+/// A decimal field is chopped to 2 places. It is not rounded.
+double espRegisterHundredths(Object? value, Object? cents) {
+  final int? fromCents = _registerCents(cents);
+  if (fromCents != null) {
+    return fromCents / 100.0;
+  }
+  return _hundredthsFromDecimal(value);
+}
+
+int? _registerCents(Object? cents) {
+  if (cents == null) {
+    return null;
+  }
   if (cents is int) {
-    return cents / 100.0;
+    return cents;
   }
-  if (cents is num) {
-    return cents.toInt() / 100.0;
+  if (cents is num && cents == cents.roundToDouble()) {
+    return cents.toInt();
   }
-  final int? parsed = int.tryParse('${cents ?? ''}'.trim());
-  if (parsed != null) {
-    return parsed / 100.0;
+  final String text = cents.toString().trim();
+  if (text.isEmpty) {
+    return null;
   }
-  return double.tryParse('${value ?? 0}') ?? 0;
+  return int.tryParse(text);
+}
+
+double _hundredthsFromDecimal(Object? value) {
+  if (value == null) {
+    return 0;
+  }
+  final String text = value.toString().trim();
+  if (text.isEmpty) {
+    return 0;
+  }
+  final bool negative = text.startsWith('-');
+  final String body = negative ? text.substring(1) : text;
+  final int dot = body.indexOf('.');
+  final String wholeText = dot < 0 ? body : body.substring(0, dot);
+  final int whole = int.tryParse(wholeText) ?? 0;
+  String frac = dot < 0 ? '' : body.substring(dot + 1);
+  final StringBuffer digits = StringBuffer();
+  for (int i = 0; i < frac.length; i++) {
+    final int code = frac.codeUnitAt(i);
+    if (code >= 48 && code <= 57) {
+      digits.writeCharCode(code);
+    }
+  }
+  frac = digits.toString();
+  if (frac.length > 2) {
+    frac = frac.substring(0, 2);
+  }
+  final int cents = whole * 100 + (int.tryParse(frac.padRight(2, '0')) ?? 0);
+  final double scaled = cents / 100.0;
+  return negative ? -scaled : scaled;
 }
 
 class SystemLog {
@@ -709,6 +954,11 @@ class SaleTransaction {
     return !isTest && pendingAccountAmount > 0;
   }
 
+  /// Fuel is already in the book, but cash, udhaar, and account are not chosen yet.
+  bool get isPaymentPending {
+    return !isTest && payment == PaymentMethod.pending;
+  }
+
   bool get isDigitalAccountPayment {
     switch (payment) {
       case PaymentMethod.bankAccount:
@@ -716,6 +966,7 @@ class SaleTransaction {
         return !isTest && accountAmount > 0;
       case PaymentMethod.cash:
       case PaymentMethod.udhaar:
+      case PaymentMethod.pending:
         return false;
     }
   }
@@ -1239,6 +1490,8 @@ PaymentMethod paymentMethodFromStorage(String? raw) {
       return PaymentMethod.bankAccount;
     case 'easypaisa':
       return PaymentMethod.easyPaisa;
+    case 'pending':
+      return PaymentMethod.pending;
     default:
       return PaymentMethod.cash;
   }

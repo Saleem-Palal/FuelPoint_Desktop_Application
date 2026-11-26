@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../data/sqlite_customer_directory_repository.dart';
@@ -42,12 +43,8 @@ Future<void> reloadCustomerPersistence(Ref ref) async {
     ref.read(customerDirectoryCacheProvider.notifier).state = customers;
     ref.read(unifiedLedgerCacheProvider.notifier).state = ledger;
     bumpCustomerRevision(ref.read(customerRevisionProvider.notifier));
-  } catch (_) {
-    ref.read(customerDirectoryCacheProvider.notifier).state =
-        const <CustomerProfile>[];
-    ref.read(unifiedLedgerCacheProvider.notifier).state =
-        const <UnifiedUdhaarRow>[];
-    bumpCustomerRevision(ref.read(customerRevisionProvider.notifier));
+  } catch (error, stack) {
+    debugPrint('Could not load customers / udhaar ledger: $error\n$stack');
     rethrow;
   }
 }

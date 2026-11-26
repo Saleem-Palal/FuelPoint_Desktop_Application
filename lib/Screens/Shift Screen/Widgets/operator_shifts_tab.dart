@@ -31,10 +31,10 @@ class OperatorShiftsTab extends ConsumerWidget {
   Future<void> _endShift(BuildContext context, WidgetRef ref) async {
     final ShiftWorkspaceState workspace = ref.read(shiftWorkspaceProvider);
     if (!workspace.canEndShift) {
-      if (workspace.hasUnconfirmedAccount && context.mounted) {
+      if (workspace.hasUnassignedPayment && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(ShiftLifecycleGuard.pendingAccountBlockedMessage()),
+            content: Text(ShiftLifecycleGuard.pendingPaymentBlockedMessage()),
             backgroundColor: DispensrTokens.of(context).warn,
           ),
         );
@@ -53,11 +53,11 @@ class OperatorShiftsTab extends ConsumerWidget {
     if (shift == null) {
       return;
     }
-    if (workspace.hasUnconfirmedAccount) {
+    if (workspace.hasUnassignedPayment) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(ShiftLifecycleGuard.pendingAccountBlockedMessage()),
+            content: Text(ShiftLifecycleGuard.pendingPaymentBlockedMessage()),
             backgroundColor: DispensrTokens.of(context).warn,
           ),
         );
@@ -152,10 +152,10 @@ class OperatorShiftsTab extends ConsumerWidget {
         );
         return;
       }
-      if (result.outcome == HandoverOutcome.pendingAccount && context.mounted) {
+      if (result.outcome == HandoverOutcome.pendingPayment && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(ShiftLifecycleGuard.pendingAccountBlockedMessage()),
+            content: Text(ShiftLifecycleGuard.pendingPaymentBlockedMessage()),
             backgroundColor: DispensrTokens.of(context).warn,
           ),
         );
@@ -750,9 +750,7 @@ class _ActiveShiftCard extends ConsumerWidget {
             const SizedBox(height: 8),
             Row(
               children: <Widget>[
-                Expanded(
-                  child: ShiftAccountPaymentsCard(metrics: metrics),
-                ),
+                Expanded(child: ShiftAccountPaymentsCard(metrics: metrics)),
                 const SizedBox(width: 8),
                 Expanded(
                   child: ShiftKpiCard(

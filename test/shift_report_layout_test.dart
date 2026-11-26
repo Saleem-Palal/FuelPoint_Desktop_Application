@@ -403,6 +403,7 @@ void main() {
       expect(shiftReportPaymentLabel(PaymentMethod.bankAccount), 'ACC');
       expect(shiftReportPaymentLabel(PaymentMethod.easyPaisa), 'ACC');
       expect(shiftReportPaymentLabel(PaymentMethod.udhaar), 'Udhr');
+      expect(shiftReportPaymentLabel(PaymentMethod.pending), 'Pend');
     });
 
     test('direct sales are listed separately from dispenser units', () {
@@ -539,7 +540,41 @@ void main() {
       ];
 
       final List<HelperSaleRecord> account = shiftReportAccountSales(sales);
-      expect(account.map((HelperSaleRecord row) => row.tokenNo), <int>[2, 3]);
+      expect(account.map((HelperSaleRecord row) => row.tokenNo), <int>[3, 2]);
+    });
+
+    test('orders by time with newest first across units', () {
+      final DateTime morning = DateTime(2026, 10, 16, 9);
+      final List<HelperSaleRecord> sales = <HelperSaleRecord>[
+        _sale(
+          tokenNo: 10,
+          unitId: 1,
+          timestamp: morning,
+          opening: 100,
+          closing: 110,
+        ).copyWith(payment: PaymentMethod.bankAccount),
+        _sale(
+          tokenNo: 20,
+          unitId: 2,
+          timestamp: morning.add(const Duration(hours: 3)),
+          opening: 200,
+          closing: 210,
+        ).copyWith(payment: PaymentMethod.easyPaisa),
+        _sale(
+          tokenNo: 15,
+          unitId: 1,
+          timestamp: morning.add(const Duration(hours: 1)),
+          opening: 110,
+          closing: 120,
+        ).copyWith(payment: PaymentMethod.bankAccount),
+      ];
+
+      final List<HelperSaleRecord> account = shiftReportAccountSales(sales);
+      expect(account.map((HelperSaleRecord row) => row.tokenNo), <int>[
+        20,
+        15,
+        10,
+      ]);
     });
   });
 
@@ -667,27 +702,24 @@ void main() {
     });
   });
 
-  test(
-    'waiting account shows on the row and stays out of the account total',
-    () {
-      final HelperSaleRecord row =
-          _sale(
-            tokenNo: 1,
-            unitId: 1,
-            timestamp: DateTime(2026, 9, 1),
-            opening: 10,
-            closing: 20,
-          ).copyWith(
-            payment: PaymentMethod.bankAccount,
-            amountPkr: 2989,
-            cashAmount: 2000,
-            accountAmount: 0,
-            pendingAccountAmount: 989,
-          );
-      expect(row.accountTender, 0);
-      expect(shiftSaleAccountColumn(row), 989);
-      expect(shiftSalePaymentLabel(row), 'Bank Account · Pending');
-      expect(shiftSalePaymentLabel(row, short: true), 'ACC · Pending');
-    },
-  );
+  test('an old account hold still counts as account', () {
+    final HelperSaleRecord row =
+        _sale(
+          tokenNo: 1,
+          unitId: 1,
+          timestamp: DateTime(2026, 9, 1),
+          opening: 10,
+          closing: 20,
+        ).copyWith(
+          payment: PaymentMethod.bankAccount,
+          amountPkr: 2989,
+          cashAmount: 2000,
+          accountAmount: 0,
+          pendingAccountAmount: 989,
+        );
+    expect(row.accountTender, 989);
+    expect(shiftSaleAccountColumn(row), 989);
+    expect(shiftSalePaymentLabel(row), 'Bank Account');
+    expect(shiftSalePaymentLabel(row, short: true), 'ACC');
+  });
 }

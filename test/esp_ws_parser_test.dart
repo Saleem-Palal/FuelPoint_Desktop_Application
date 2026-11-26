@@ -123,6 +123,30 @@ void main() {
     expect(isNullHangupCycle(lastPumpingLiters: null, packetLiters: 0), isTrue);
   });
 
+  test('liter cents 882 stay 8.82 and a dash status is not idle', () {
+    final String raw = jsonEncode(<String, Object>{
+      'unit': 1,
+      'cmd': 'TELEMETRY',
+      'telemetry': <String, Object>{
+        'amount': 2362,
+        'liters': 8.74,
+        'liter_cents': 882,
+        'rate': 267.8,
+        'rate_cents': 26780,
+        'meter': 10,
+        'meter_cents': 1000,
+        'status': '-',
+      },
+    });
+    final DispenserTelemetry? packet = parser.tryParse(raw);
+    expect(packet, isNotNull);
+    expect(packet!.statusKnown, isFalse);
+    expect(tryDispenserStatusFromWire('-'), isNull);
+    expect(packet.volumeLiters, closeTo(8.82, 0.0001));
+    expect(packet.rate, closeTo(267.80, 0.0001));
+    expect(espRegisterHundredths('8.829', null), closeTo(8.82, 0.0001));
+  });
+
   test('seed hosts land on Tenda reserved IPs and port 81', () {
     expect(UnitEndpoint.seedFor(1).host, '192.168.0.110');
     expect(UnitEndpoint.seedFor(2).host, '192.168.0.120');

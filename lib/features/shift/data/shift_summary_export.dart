@@ -17,6 +17,7 @@ import '../../../services/database_helper.dart';
 import '../../customer/data/sqlite_unified_udhaar_repository.dart';
 import '../../customer/domain/customer_models.dart';
 import '../../station/domain/dispenser_models.dart';
+import '../../station/domain/fdx_ok_log.dart';
 import '../../station/domain/fuel_precision.dart';
 import '../../station/domain/money_format.dart';
 import '../domain/shift_models.dart';
@@ -82,6 +83,17 @@ class ShiftSummaryExport {
 
   static const Set<int> _accountNumeric = <int>{2, 3, 4, 5, 6};
 
+  /// Body copy on the shift PDF. Banner chips and KPI pills keep their sizes.
+  static const double _shiftSectionFontSize = 10;
+  static const double _shiftNoteFontSize = 10;
+  static const double _shiftReadingsTableHeaderFontSize = 10;
+  static const double _shiftReadingsTableDataFontSize = 8;
+  static const double _shiftDetailTableHeaderFontSize = 9;
+  static const double _shiftDetailTableDataFontSize = 7;
+  static const double _shiftTotalsFontSize = 11;
+  static const double _shiftKvLabelFontSize = 10;
+  static const double _shiftKvValueFontSize = 11;
+
   Future<File> printPdf(
     ShiftSummary summary, {
     bool showUnit5 = false,
@@ -101,6 +113,11 @@ class ShiftSummaryExport {
       showUnit5: showUnit5,
       unitId: unitId,
       udhaarLedger: await _udhaarLedgerFor(summary.shift.shiftId),
+      fdxOkLogs: await _fdxOkLogsFor(
+        summary.shift.shiftId,
+        showUnit5: showUnit5,
+        unitId: unitId,
+      ),
     );
     final String stamp = _fileStamp(summary.shift.endTime ?? DateTime.now());
     final File file = await PdfFileExport.save(
@@ -184,6 +201,7 @@ class ShiftSummaryExport {
     bool showUnit5 = false,
     int? unitId,
     List<UnifiedUdhaarRow> udhaarLedger = const <UnifiedUdhaarRow>[],
+    List<FdxOkLogEntry> fdxOkLogs = const <FdxOkLogEntry>[],
   }) async {
     await Future<void>.delayed(Duration.zero);
     final PdfTypeface fonts = await PdfTypeface.load();
@@ -252,7 +270,7 @@ class ShiftSummaryExport {
         if (unitId != null) <String>['Units', formatUnitLabel(unitId)],
       ],
     );
-    flow.section('FINANCIAL SUMMARY');
+    flow.section('FINANCIAL SUMMARY', fontSize: _shiftSectionFontSize);
     flow.kpis(<List<String>>[
       <String>['Total Sale', formatTablePkr(reportTotalSale)],
       <String>['Cash only Sales', formatTablePkr(cashOnlySales)],
@@ -281,7 +299,7 @@ class ShiftSummaryExport {
       <String>['Variance', varianceText],
     ]);
     if (showDispenserSections) {
-      flow.section('READINGS');
+      flow.section('READINGS', fontSize: _shiftSectionFontSize);
       final List<List<String>> readingRows = <List<String>>[
         for (final ShiftUnitReading unit in readings)
           for (final ShiftRateReadingRow row in unit.rows)
@@ -315,7 +333,10 @@ class ShiftSummaryExport {
         ]);
       }
       if (readingRows.isEmpty) {
-        flow.note('No dispenser readings for this shift');
+        flow.note(
+          'No dispenser readings for this shift',
+          fontSize: _shiftNoteFontSize,
+        );
       } else {
         flow.table(
           headers: const <String>[
@@ -329,6 +350,9 @@ class ShiftSummaryExport {
             'Amount',
           ],
           rows: readingRows,
+          fontSize: _shiftReadingsTableHeaderFontSize,
+          dataFontSize: _shiftReadingsTableDataFontSize,
+          boldData: true,
           numeric: const <int>{1, 2, 3, 4, 5, 6, 7},
           flex: const <int, double>{
             0: 0.9,
@@ -342,6 +366,7 @@ class ShiftSummaryExport {
           },
         );
       }
+      _writeFdxOkSection(flow, shift: shift, logs: fdxOkLogs);
       _writeUdhaarSection(
         flow,
         ledger: udhaarLedger,
@@ -355,15 +380,18 @@ class ShiftSummaryExport {
       );
       flow.section(
         'ITEMIZED SALES  ·  ${shift.shiftId}  ·  ${shift.operatorName}',
+        fontSize: _shiftSectionFontSize,
       );
       if (unitGroups.isEmpty) {
-        flow.note('No sales on this shift');
+        flow.note('No sales on this shift', fontSize: _shiftNoteFontSize);
       } else {
         for (final ShiftUnitSaleGroup group in unitGroups) {
           flow.table(
             caption: unitGroups.length > 1 ? 'UNIT ${group.unitId}' : null,
             headers: _saleHeaders,
-            fontSize: 8,
+            fontSize: _shiftDetailTableHeaderFontSize,
+            dataFontSize: _shiftDetailTableDataFontSize,
+            boldData: true,
             numeric: const <int>{2, 3, 4, 5, 6, 8, 9},
             contentDriven: true,
             padding: const pw.EdgeInsets.symmetric(horizontal: 2, vertical: 3),
@@ -389,9 +417,9 @@ class ShiftSummaryExport {
       );
     }
     if (showDirectSales) {
-      flow.section('DIRECT SALES');
+      flow.section('DIRECT SALES', fontSize: _shiftSectionFontSize);
       if (directSales.isEmpty) {
-        flow.note('No direct sales this shift');
+        flow.note('No direct sales this shift', fontSize: _shiftNoteFontSize);
       } else {
         flow.table(
           headers: const <String>[
@@ -402,6 +430,9 @@ class ShiftSummaryExport {
             'Amount',
             'Customer',
           ],
+          fontSize: _shiftDetailTableHeaderFontSize,
+          dataFontSize: _shiftDetailTableDataFontSize,
+          boldData: true,
           numeric: const <int>{2, 3, 4},
           contentDriven: true,
           rows: <List<String>>[
@@ -424,10 +455,16 @@ class ShiftSummaryExport {
           ? '${reportSales.length} dispenser transaction${reportSales.length == 1 ? '' : 's'}'
           : '${directSales.length} direct sale${directSales.length == 1 ? '' : 's'}',
       'Total liters dispensed  ${formatTableLiters(showDispenserSections ? reportLiters : _directSaleLiters(directSales))}',
+      fontSize: _shiftTotalsFontSize,
     );
     if (shift.notes.isNotEmpty) {
       flow.gap(10);
-      flow.kv('Handover notes', shift.notes);
+      flow.kv(
+        'Handover notes',
+        shift.notes,
+        labelFontSize: _shiftKvLabelFontSize,
+        valueFontSize: _shiftKvValueFontSize,
+      );
     }
     await flow.write(doc);
     return doc.save(enableEventLoopBalancing: true);
@@ -439,20 +476,25 @@ class ShiftSummaryExport {
     required bool showUnit5,
     int? unitId,
   }) {
-    flow.section('ACCOUNT');
+    flow.section('ACCOUNT', fontSize: _shiftSectionFontSize);
     final List<HelperSaleRecord> rows = shiftReportAccountSales(
       sales,
       showUnit5: showUnit5,
       unitId: unitId,
     );
     if (rows.isEmpty) {
-      flow.note('ACCOUNT TRANSACTIONS  ·  No account sales this shift');
+      flow.note(
+        'ACCOUNT TRANSACTIONS  ·  No account sales this shift',
+        fontSize: _shiftNoteFontSize,
+      );
       return;
     }
     flow.table(
       caption: 'ACCOUNT TRANSACTIONS',
       headers: _accountHeaders,
-      fontSize: 8,
+      fontSize: _shiftDetailTableHeaderFontSize,
+      dataFontSize: _shiftDetailTableDataFontSize,
+      boldData: true,
       numeric: _accountNumeric,
       contentDriven: true,
       padding: const pw.EdgeInsets.symmetric(horizontal: 2, vertical: 3),
@@ -495,7 +537,7 @@ class ShiftSummaryExport {
     required List<UnifiedUdhaarRow> ledger,
     required List<HelperSaleRecord> sales,
   }) {
-    flow.section('UDHAAR');
+    flow.section('UDHAAR', fontSize: _shiftSectionFontSize);
     final List<ShiftUdhaarLine> recovery = <ShiftUdhaarLine>[
       for (final UnifiedUdhaarRow row in shiftUdhaarRecoveryRows(ledger))
         ShiftUdhaarLine.of(
@@ -531,13 +573,18 @@ class ShiftSummaryExport {
     required List<ShiftUdhaarLine> lines,
   }) {
     if (lines.isEmpty) {
-      flow.note('$caption  ·  $emptyNote');
+      flow.note(
+        '$caption  ·  $emptyNote',
+        fontSize: _shiftNoteFontSize,
+      );
       return;
     }
     flow.table(
       caption: caption,
       headers: _udhaarHeaders,
-      fontSize: 7,
+      fontSize: _shiftDetailTableHeaderFontSize,
+      dataFontSize: _shiftDetailTableDataFontSize,
+      boldData: true,
       numeric: _udhaarNumeric,
       contentDriven: true,
       padding: const pw.EdgeInsets.symmetric(horizontal: 2, vertical: 3),
@@ -617,6 +664,68 @@ class ShiftSummaryExport {
       debugPrint('Shift PDF udhaar ledger failed: $error');
       return const <UnifiedUdhaarRow>[];
     }
+  }
+
+  /// Loads FDX board OK presses recorded under this shift for the PDF appendix.
+  Future<List<FdxOkLogEntry>> _fdxOkLogsFor(
+    String shiftId, {
+    required bool showUnit5,
+    int? unitId,
+  }) async {
+    final int? pk = parseShiftPk(shiftId);
+    if (pk == null || pk <= 0) {
+      return const <FdxOkLogEntry>[];
+    }
+    try {
+      final List<Map<String, Object?>> rows = await DatabaseHelper.instance
+          .queryFdxOkLogsByShiftId(shiftPk: pk, unitId: unitId);
+      return rows
+          .map(FdxOkLogEntry.fromRow)
+          .where(
+            (FdxOkLogEntry row) => includeShiftReportUnit(
+              row.unitId,
+              showUnit5: showUnit5,
+              unitId: unitId,
+            ),
+          )
+          .toList(growable: false);
+    } catch (error) {
+      debugPrint('Shift PDF FDX OK history failed: $error');
+      return const <FdxOkLogEntry>[];
+    }
+  }
+
+  /// Lists each FDX OK on this shift so handover PDFs match the sale-floor log.
+  void _writeFdxOkSection(
+    PdfSheet flow, {
+    required OperatorShiftRecord shift,
+    required List<FdxOkLogEntry> logs,
+  }) {
+    flow.section('FDX OK HISTORY', fontSize: _shiftSectionFontSize);
+    if (logs.isEmpty) {
+      flow.note(
+        'No FDX board OK presses on this shift',
+        fontSize: _shiftNoteFontSize,
+      );
+      return;
+    }
+    flow.table(
+      headers: const <String>['Unit', 'Date & Time', 'Operator', 'Shift'],
+      rows: <List<String>>[
+        for (final FdxOkLogEntry row in logs)
+          <String>[
+            formatUnitLabel(row.unitId),
+            formatCompactDateTime(row.at),
+            row.operatorName,
+            shift.shiftId,
+          ],
+      ],
+      fontSize: _shiftDetailTableHeaderFontSize,
+      dataFontSize: _shiftDetailTableDataFontSize,
+      boldData: true,
+      numeric: const <int>{0},
+      flex: const <int, double>{0: 0.75, 1: 1.2, 2: 1.1, 3: 0.85},
+    );
   }
 
   List<String> _itemizedSaleRow(HelperSaleRecord row) {

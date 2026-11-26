@@ -110,6 +110,22 @@ class ShiftWorkspaceState {
 
   bool get hasUnconfirmedAccount => pendingAccountSales.isNotEmpty;
 
+  /// Open-shift fills that still have no cash, udhaar, or account choice.
+  bool get hasUnassignedPayment => unassignedPaymentSales.isNotEmpty;
+
+  List<HelperSaleRecord> get unassignedPaymentSales {
+    final OperatorShiftRecord? open = activeShift;
+    if (open == null) {
+      return const <HelperSaleRecord>[];
+    }
+    return salesForOutgoingOperator(sales, open)
+        .where(
+          (HelperSaleRecord row) =>
+              row.payment == PaymentMethod.pending && !row.isTest,
+        )
+        .toList();
+  }
+
   List<HelperSaleRecord> get pendingAccountSales {
     final OperatorShiftRecord? open = activeShift;
     if (open == null) {
@@ -561,6 +577,7 @@ class ShiftWorkspaceNotifier extends Notifier<ShiftWorkspaceState> {
     required double accountAmount,
     required double pendingAccountAmount,
     String? customerName,
+    String? vehicleNo,
     bool? edited,
   }) {
     final int index = state.sales.indexWhere(
@@ -578,6 +595,7 @@ class ShiftWorkspaceNotifier extends Notifier<ShiftWorkspaceState> {
       accountAmount: accountAmount,
       pendingAccountAmount: pendingAccountAmount,
       customerName: customerName,
+      vehicleNo: vehicleNo,
       edited: edited,
     );
     state = state.copyWith(sales: next);
@@ -607,9 +625,7 @@ class ShiftWorkspaceNotifier extends Notifier<ShiftWorkspaceState> {
 
   ShiftWindowMetrics _metricsWithRecoveries(OperatorShiftRecord shift) {
     return metricsForSales(
-      List<HelperSaleRecord>.from(
-        salesForOutgoingOperator(state.sales, shift),
-      ),
+      List<HelperSaleRecord>.from(salesForOutgoingOperator(state.sales, shift)),
       udhaarRecoveryTotal: state.udhaarRecoveryTotal,
       udhaarRecoveryAccountTotal: state.udhaarRecoveryAccountTotal,
       udhaarRecoveryPartialTotal: state.udhaarRecoveryPartialTotal,
@@ -797,8 +813,8 @@ class ShiftWorkspaceNotifier extends Notifier<ShiftWorkspaceState> {
     if (state.pendingReconciliation != null) {
       return const ShiftHandoverResult(outcome: HandoverOutcome.alreadyPending);
     }
-    if (state.hasUnconfirmedAccount) {
-      return const ShiftHandoverResult(outcome: HandoverOutcome.pendingAccount);
+    if (state.hasUnassignedPayment) {
+      return const ShiftHandoverResult(outcome: HandoverOutcome.pendingPayment);
     }
     final OperatorShiftRecord? open = state.activeShift;
     if (open == null) {
@@ -925,8 +941,7 @@ class ShiftWorkspaceNotifier extends Notifier<ShiftWorkspaceState> {
     if (!state.isUnverifiedSession) {
       return true;
     }
-    final bool ok =
-        fingerprintVerified || await verifyActiveOperatorPin(pin);
+    final bool ok = fingerprintVerified || await verifyActiveOperatorPin(pin);
     if (!ok) {
       return false;
     }
@@ -966,8 +981,8 @@ class ShiftWorkspaceNotifier extends Notifier<ShiftWorkspaceState> {
     if (state.pendingReconciliation != null) {
       return const ShiftHandoverResult(outcome: HandoverOutcome.alreadyPending);
     }
-    if (state.hasUnconfirmedAccount) {
-      return const ShiftHandoverResult(outcome: HandoverOutcome.pendingAccount);
+    if (state.hasUnassignedPayment) {
+      return const ShiftHandoverResult(outcome: HandoverOutcome.pendingPayment);
     }
     final OperatorShiftRecord? open = state.activeShift;
     if (open == null) {

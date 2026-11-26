@@ -1,3 +1,4 @@
+import '../../station/domain/dispenser_models.dart';
 import '../domain/telemetry_models.dart';
 import 'java_mid.dart';
 
@@ -18,19 +19,24 @@ Type33Frame? decodeType33(String payload) {
       product: _product(javaMid(payload, 4, 1)),
       pumpStatus: pumpStatus,
       totalAmount: pumpStatus == PumpStatus.rupeesPreset
-          ? double.parse(amountRaw)
+          ? int.parse(amountRaw).toDouble()
           : pumpStatus == PumpStatus.litersPreset
           ? 0
-          : double.parse(amountRaw) / 100.0,
+          : int.parse(amountRaw) / 100.0,
       volumeLiters: pumpStatus == PumpStatus.litersPreset
-          ? double.parse(amountRaw)
-          : double.parse(volumeRaw) / 100.0,
+          ? int.parse(amountRaw).toDouble()
+          : int.parse(volumeRaw) / 100.0,
       unitRate: javaMoney(payload, 21, 5),
       totalMeter: javaMoney(payload, 26, 8),
     );
   } catch (_) {
     return null;
   }
+}
+
+/// Type-33 volume after a preset stop. The board may send a frame below the last active sample.
+double type33VolumeWithPeak(double decodedLiters, double? sessionPeakLiters) {
+  return bumpCyclePeakLiters(sessionPeakLiters, decodedLiters);
 }
 
 ProductType _product(String code) {

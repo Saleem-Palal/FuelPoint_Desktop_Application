@@ -1,0 +1,18 @@
+---
+description: ESP32 station harness pins are fixed. Do not renumber them unless the user asks.
+globs: esp32_standalone/**/*
+alwaysApply: true
+---
+
+# ESP32 GPIO pins are fixed
+
+The station harness is `esp32_standalone/ESP32_FDX_Monitor/ESP32_GPIO_PIN_GUIDE.md`.
+Never change these pins unless the user asks.
+
+- INMP441: SD GPIO 32, WS GPIO 25, SCK GPIO 33. VDD 3.3 V, GND and L/R to ground.
+- MAX98357A: DIN GPIO 22, LRC GPIO 26, BCLK GPIO 27. VIN 5 V from LM2596. Speaker on the amp outputs.
+- PTT: GPIO 18 to ground.
+- FDX UART2: GPIO 16 RX from FDX TX, GPIO 17 TX to FDX RX. Never GPIO 1/3.
+- Keypad relay VIN: GPIO 4.
+- FDX reset relay VIN: GPIO 21. VCC is 5 V. Idle is disconnected (not driven). LOW for 3 seconds presses reset.
+- GPIO 5 stays the buzzer. `IC_MIC_SHIFT` is a bit shift, not GPIO 16.

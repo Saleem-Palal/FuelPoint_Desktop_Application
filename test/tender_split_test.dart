@@ -4,6 +4,27 @@ import 'package:fuel_dispenser/features/station/domain/dispenser_models.dart';
 
 void main() {
   group('resolveAccountSplit tender columns', () {
+    test('pending leaves cash and account at zero', () {
+      final split = resolveAccountSplit(
+        payment: PaymentMethod.pending,
+        saleAmount: 2500,
+        cashNow: 2500,
+        accountNow: 2500,
+      );
+      expect(split.payment, PaymentMethod.pending);
+      expect(split.cashAmount, 0);
+      expect(split.accountAmount, 0);
+      final held = accountPersistSplit(
+        payment: split.payment,
+        cashAmount: split.cashAmount,
+        accountAmount: split.accountAmount,
+      );
+      expect(held.cashAmount, 0);
+      expect(held.accountAmount, 0);
+      expect(held.pendingAccountAmount, 0);
+      expect(paymentMethodFromStorage('Pending'), PaymentMethod.pending);
+    });
+
     test('cash-only fills Cash and leaves Account empty', () {
       final split = resolveAccountSplit(
         payment: PaymentMethod.cash,
@@ -89,26 +110,26 @@ void main() {
       expect(accountOverpayBaqaya(saleAmount: 8000, accountNow: 10000), 2000);
     });
 
-    test('pending bank remainder is not credited until confirm', () {
+    test('account money is credited on the sale', () {
       final held = accountPersistSplit(
         payment: PaymentMethod.bankAccount,
         cashAmount: 2000,
         accountAmount: 989,
       );
       expect(held.cashAmount, 2000);
-      expect(held.accountAmount, 0);
-      expect(held.pendingAccountAmount, 989);
+      expect(held.accountAmount, 989);
+      expect(held.pendingAccountAmount, 0);
     });
 
-    test('udhaar account slice waits in pending until proof confirm', () {
+    test('udhaar account slice is credited on the sale', () {
       final held = accountPersistSplit(
         payment: PaymentMethod.udhaar,
         cashAmount: 200,
         accountAmount: 300,
       );
       expect(held.cashAmount, 200);
-      expect(held.accountAmount, 0);
-      expect(held.pendingAccountAmount, 300);
+      expect(held.accountAmount, 300);
+      expect(held.pendingAccountAmount, 0);
       final SaleTransaction txn = SaleTransaction(
         tokenNo: 300001,
         unitId: 1,
@@ -120,13 +141,13 @@ void main() {
         timestamp: DateTime(2026, 10, 23),
         payment: PaymentMethod.udhaar,
         cashAmount: 200,
-        pendingAccountAmount: 300,
+        accountAmount: 300,
       );
-      expect(txn.isAccountPending, isTrue);
-      expect(txn.needsAccountProof, isTrue);
+      expect(txn.isAccountPending, isFalse);
+      expect(txn.isPaymentPending, isFalse);
     });
 
-    test('edit that changes Account holds the slice in pending', () {
+    test('edit that changes Account keeps the slice on the sale', () {
       final SaleTransaction saved = SaleTransaction(
         tokenNo: 400001,
         unitId: 1,
@@ -148,9 +169,9 @@ void main() {
         accountAmount: 800,
       );
       expect(held.cashAmount, 200);
-      expect(held.accountAmount, 0);
-      expect(held.pendingAccountAmount, 800);
-      expect(held.clearProof, isTrue);
+      expect(held.accountAmount, 800);
+      expect(held.pendingAccountAmount, 0);
+      expect(held.clearProof, isFalse);
     });
 
     test('edit that only changes vehicle keeps credited Account', () {
@@ -180,7 +201,7 @@ void main() {
       expect(held.clearProof, isFalse);
     });
 
-    test('edit cash to Udhaar with Account sends that slice to pending', () {
+    test('edit cash to Udhaar with Account credits that slice', () {
       final SaleTransaction saved = SaleTransaction(
         tokenNo: 400003,
         unitId: 1,
@@ -200,12 +221,12 @@ void main() {
         accountAmount: 300,
       );
       expect(held.cashAmount, 200);
-      expect(held.accountAmount, 0);
-      expect(held.pendingAccountAmount, 300);
-      expect(held.clearProof, isTrue);
+      expect(held.accountAmount, 300);
+      expect(held.pendingAccountAmount, 0);
+      expect(held.clearProof, isFalse);
     });
 
-    test('last-10 Udhaar recover holds Account as pending for proof', () {
+    test('last-10 Udhaar recover credits the Account slice', () {
       final split = resolveAccountSplit(
         payment: PaymentMethod.udhaar,
         saleAmount: 5000,
@@ -219,8 +240,8 @@ void main() {
       );
       expect(split.payment, PaymentMethod.udhaar);
       expect(held.cashAmount, 200);
-      expect(held.accountAmount, 0);
-      expect(held.pendingAccountAmount, 300);
+      expect(held.accountAmount, 300);
+      expect(held.pendingAccountAmount, 0);
       expect(
         udhaarCreditRupees(
           saleAmount: 5000,
@@ -229,6 +250,47 @@ void main() {
         ),
         4500,
       );
+    });
+  });
+
+  group('resolveUdhaarPendingConfirm', () {
+    test('an empty Udhaar slice becomes an Account sale', () {
+      final confirmed = resolveUdhaarPendingConfirm(
+        saleAmount: 5000,
+        cashAmount: 2000,
+        udhaarAmount: 0,
+        accountAmount: 500,
+      );
+      expect(confirmed.payment, PaymentMethod.bankAccount);
+      expect(confirmed.cashAmount, 2000);
+      expect(confirmed.accountAmount, 3000);
+      expect(confirmed.udhaarAmount, 0);
+    });
+
+    test('a typed Udhaar amount stays on the customer', () {
+      final confirmed = resolveUdhaarPendingConfirm(
+        saleAmount: 5000,
+        cashAmount: 1000,
+        udhaarAmount: 2500,
+        accountAmount: 1500,
+      );
+      expect(confirmed.payment, PaymentMethod.udhaar);
+      expect(confirmed.cashAmount, 1000);
+      expect(confirmed.accountAmount, 1500);
+      expect(confirmed.udhaarAmount, 2500);
+    });
+
+    test('empty Udhaar and full cash becomes a cash ticket', () {
+      final confirmed = resolveUdhaarPendingConfirm(
+        saleAmount: 1000,
+        cashAmount: 1000,
+        udhaarAmount: 0,
+        accountAmount: 0,
+      );
+      expect(confirmed.payment, PaymentMethod.cash);
+      expect(confirmed.cashAmount, 1000);
+      expect(confirmed.accountAmount, 0);
+      expect(confirmed.udhaarAmount, 0);
     });
   });
 

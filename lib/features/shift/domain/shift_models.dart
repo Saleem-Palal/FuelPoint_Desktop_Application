@@ -27,6 +27,7 @@ enum HandoverOutcome {
   alreadyPending,
   unitsDispensing,
   pendingAccount,
+  pendingPayment,
 }
 
 /// Default attendant reward until a station setting is persisted.
@@ -328,6 +329,8 @@ class HelperSaleRecord {
       case PaymentMethod.bankAccount:
       case PaymentMethod.easyPaisa:
         return cashAmount;
+      case PaymentMethod.pending:
+        return 0;
     }
   }
 
@@ -336,17 +339,16 @@ class HelperSaleRecord {
     switch (payment) {
       case PaymentMethod.bankAccount:
       case PaymentMethod.easyPaisa:
-        if (pendingAccountAmount > 0) {
-          return accountAmount;
-        }
-        if (cashAmount > 0 || accountAmount > 0) {
-          return accountAmount;
+        final double credited = accountAmount + pendingAccountAmount;
+        if (cashAmount > 0 || credited > 0) {
+          return credited;
         }
         return amountPkr;
       case PaymentMethod.cash:
+      case PaymentMethod.pending:
         return 0;
       case PaymentMethod.udhaar:
-        return accountAmount;
+        return accountAmount + pendingAccountAmount;
     }
   }
 
@@ -546,13 +548,28 @@ class ShiftWindowMetrics {
   /// Account portion plus Cash Now Account. Excludes Cash Now Udhaar.
   double get accountTicketTotal => cashNow + accountSales;
 
-  /// Pure cash tickets: readings minus credit, account, and both cash-now figures.
+  /// Fuel already pumped whose payment method is still not chosen.
+  ///
+  /// Meter readings include these rupees. They must not be treated as cash
+  /// in the drawer until the operator sets cash, udhaar, or account.
+  double get pendingTicketTotal {
+    double total = 0;
+    for (final HelperSaleRecord row in sales) {
+      if (!row.isTest && row.payment == PaymentMethod.pending) {
+        total += row.amountPkr;
+      }
+    }
+    return total;
+  }
+
+  /// Pure cash tickets: readings minus credit, account, pending, and cash-now.
   double cashOnlySalesFromReadings(double readingsTotalSale) {
     return readingsTotalSale -
         udhaarSales -
         accountSales -
         cashNow -
-        cashNowUdhaar;
+        cashNowUdhaar -
+        pendingTicketTotal;
   }
 
   /// Cash only Sales + Udhaar Recovery (Cash) + Cash Now Account + Cash Now Udhaar.
@@ -572,8 +589,7 @@ class ShiftWindowMetrics {
     totalLiters: 0,
   );
 
-  static const String totalSaleFormula =
-      'Readings Amount (Net Volume × Rate)';
+  static const String totalSaleFormula = 'Readings Amount (Net Volume × Rate)';
   static const String expectedCashFormula =
       'Cash only Sales + Udhaar Recovery (Cash) + Cash Now Account + Cash Now Udhaar';
   static const String udhaarIssuedHint = 'Credit portion of Udhaar sales';
@@ -791,6 +807,8 @@ ShiftWindowMetrics metricsForSales(
         cash += row.cashTender;
         account += row.accountTender;
         cashNowTotal += row.cashTender;
+      case PaymentMethod.pending:
+        break;
     }
     if (firstToken == null || row.tokenNo < firstToken) {
       firstToken = row.tokenNo;

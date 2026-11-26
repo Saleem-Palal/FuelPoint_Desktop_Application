@@ -52,8 +52,8 @@ void main() {
     expect(sequenceFromToken(200007, 2), 7);
   });
 
-  test('Offline banner waits 4 seconds before marking the ESP down', () {
-    expect(StationNetDefaults.offlineDebounce, const Duration(seconds: 4));
+  test('Offline banner waits 5 seconds before marking the ESP down', () {
+    expect(StationNetDefaults.offlineDebounce, const Duration(seconds: 5));
     expect(
       DispenserSocketManager.offlineDebounce,
       StationNetDefaults.offlineDebounce,

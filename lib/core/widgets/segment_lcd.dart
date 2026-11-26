@@ -48,16 +48,24 @@ class SegmentLcd extends StatelessWidget {
     this.valueWeight = FontWeight.w400,
     this.labelGap = 8,
     this.tightValues = false,
+    this.dropShadow = true,
+    this.showGhost = true,
+    this.scaleLabels = true,
+    this.labelFontFamily = 'DSEG14ClassicMini',
+    this.strokeWidth = 0,
+    this.dividerGap = 3,
+    this.dividerInset = 0,
   });
 
-  static const String saleAmountMask = '88888888';
+  static const String saleAmountMask = '8888888888';
   static const String saleFuelMask = '888888.88';
   static const String saleMeterMask = '88888888.888';
 
   /// Pump-head type. Receipt LCD uses these same sizes.
+  /// Amount is sized for a full 10-digit whole-PKR figure on the glass.
   static const double dispenserLabelSize = 11;
   static const double dispenserValueSize = 36;
-  static const double dispenserAmountSize = 46;
+  static const double dispenserAmountSize = 36;
   static const double dispenserLitersSize = 42;
   static const double dispenserRateSize = 20;
 
@@ -184,10 +192,42 @@ class SegmentLcd extends StatelessWidget {
     );
   }
 
+  /// Same 14-segment face as the pump LCD, sized for the 576-dot head.
+  static const double receiptPrintLabelSize = 22;
+
+  static const double receiptAmountSize = 46;
+  static const double receiptLitersSize = 54;
+  static const double receiptRateSize = 26;
+
+  static double? _receiptValueSize(String label) {
+    switch (label.toUpperCase()) {
+      case 'AMOUNT':
+        return receiptAmountSize;
+      case 'LITERS':
+        return receiptLitersSize;
+      case 'RATE':
+        return receiptRateSize;
+      default:
+        return null;
+    }
+  }
+
+  static List<SegmentLcdLine> _receiptReadoutLines(List<SegmentLcdLine> lines) {
+    return <SegmentLcdLine>[
+      for (final SegmentLcdLine line in lines)
+        SegmentLcdLine(
+          label: line.label,
+          value: line.value,
+          placeholder: line.placeholder ?? _salePlaceholder(line.label),
+          valueSize: line.valueSize ?? _receiptValueSize(line.label),
+        ),
+    ];
+  }
+
   /// Thermal receipt LCD block.
   ///
-  /// [forPrint] uses white glass and black digits so a 1-bit thermal
-  /// head does not turn the amber panel into a solid black rectangle.
+  /// [forPrint] uses a rounded stroke box and black digits so the 1-bit
+  /// head does not fill the panel, and AMOUNT sits clear of the divider.
   factory SegmentLcd.receipt({
     Key? key,
     required List<SegmentLcdLine> lines,
@@ -195,20 +235,31 @@ class SegmentLcd extends StatelessWidget {
   }) {
     return SegmentLcd(
       key: key,
-      lines: _saleReadoutLines(lines),
+      lines: forPrint ? _receiptReadoutLines(lines) : _saleReadoutLines(lines),
       digitWidth: 0,
-      labelSize: dispenserLabelSize,
+      labelSize: forPrint ? receiptPrintLabelSize : dispenserLabelSize,
       valueSize: dispenserValueSize,
       labelWeight: FontWeight.w400,
+      labelFontFamily: 'DSEG14ClassicMini',
       glass: forPrint ? const Color(0xFFFFFFFF) : amberGlass,
-      ghost: forPrint ? const Color(0x1A000000) : const Color(0x14000000),
-      bezelWidth: 5,
-      frameRadius: 8,
-      glassRadius: 2,
-      glassPadding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+      ghost: forPrint ? const Color(0x00000000) : const Color(0x14000000),
+      valueUnlit: forPrint ? const Color(0x00000000) : null,
+      rule: forPrint ? inkFrame : const Color(0x40211C1A),
+      bezelWidth: forPrint ? 0 : 5,
+      strokeWidth: forPrint ? 3.5 : 0,
+      frameRadius: forPrint ? 16 : 8,
+      glassRadius: forPrint ? 12 : 2,
+      glassPadding: forPrint
+          ? const EdgeInsets.fromLTRB(12, 10, 12, 10)
+          : const EdgeInsets.fromLTRB(10, 8, 10, 8),
       dividerAfterFirst: true,
+      dividerGap: forPrint ? 14 : 3,
+      dividerInset: forPrint ? 10 : 0,
       emphasizeFirst: true,
-      gapBeforeLast: 8,
+      gapBeforeLast: forPrint ? 12 : 8,
+      dropShadow: !forPrint,
+      showGhost: !forPrint,
+      scaleLabels: !forPrint,
     );
   }
 
@@ -268,73 +319,118 @@ class SegmentLcd extends StatelessWidget {
   final FontWeight valueWeight;
   final double labelGap;
   final bool tightValues;
+  final bool dropShadow;
+  final bool showGhost;
+  final bool scaleLabels;
+  final String labelFontFamily;
+  final double strokeWidth;
+  final double dividerGap;
+  final double dividerInset;
 
   @override
   Widget build(BuildContext context) {
-    final Widget panel = Container(
-      decoration: BoxDecoration(
-        color: frame,
-        borderRadius: BorderRadius.circular(frameRadius),
-        boxShadow: const <BoxShadow>[
-          BoxShadow(
-            color: Color(0x3D000000),
-            blurRadius: 6,
-            offset: Offset(0, 2),
+    final Widget rows = Column(
+      mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
+      mainAxisAlignment: expand
+          ? (lines.length == 1
+                ? MainAxisAlignment.center
+                : MainAxisAlignment.spaceEvenly)
+          : MainAxisAlignment.center,
+      children: <Widget>[
+        for (int i = 0; i < lines.length; i++) ...<Widget>[
+          if (i == 1 && dividerAfterFirst)
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                dividerInset,
+                dividerGap,
+                dividerInset,
+                dividerGap,
+              ),
+              child: Divider(
+                height: strokeWidth > 0 ? 3 : 1,
+                thickness: strokeWidth > 0 ? 2.5 : 1,
+                color: rule,
+              ),
+            )
+          else if (i > 0 && !expand)
+            const SizedBox(height: 2),
+          if (i == lines.length - 1 && gapBeforeLast > 0)
+            SizedBox(height: gapBeforeLast),
+          _SegmentLcdRow(
+            label: lines[i].label,
+            value: lines[i].value,
+            placeholder: lines[i].placeholder,
+            digitWidth: digitWidth,
+            labelSize: labelSize,
+            valueSize:
+                lines[i].valueSize ??
+                (emphasizeFirst && i == 0
+                    ? valueSize
+                    : (emphasizeFirst ? valueSize * 0.86 : valueSize)),
+            labelWeight: labelWeight,
+            valueWeight: valueWeight,
+            labelGap: labelGap,
+            tightValues: tightValues,
+            active: active,
+            ghost: ghost,
+            valueUnlit: valueUnlit ?? ghost,
+            labelStroke: labelStroke,
+            showGhost: showGhost,
+            scaleLabels: scaleLabels,
+            labelFontFamily: labelFontFamily,
           ),
         ],
-      ),
-      padding: EdgeInsets.all(bezelWidth),
-      child: Container(
-        width: double.infinity,
-        height: expand ? double.infinity : null,
-        padding: glassPadding,
+      ],
+    );
+
+    final List<BoxShadow> shadows = dropShadow
+        ? const <BoxShadow>[
+            BoxShadow(
+              color: Color(0x3D000000),
+              blurRadius: 6,
+              offset: Offset(0, 2),
+            ),
+          ]
+        : const <BoxShadow>[];
+
+    final Widget panel;
+    if (strokeWidth > 0) {
+      final double innerRadius = (frameRadius - strokeWidth).clamp(
+        0.0,
+        frameRadius,
+      );
+      panel = Container(
         decoration: BoxDecoration(
           color: glass,
-          borderRadius: BorderRadius.circular(glassRadius),
+          borderRadius: BorderRadius.circular(frameRadius),
+          border: Border.all(color: frame, width: strokeWidth),
+          boxShadow: shadows,
         ),
-        child: Column(
-          mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
-          mainAxisAlignment: expand
-              ? (lines.length == 1
-                    ? MainAxisAlignment.center
-                    : MainAxisAlignment.spaceEvenly)
-              : MainAxisAlignment.center,
-          children: <Widget>[
-            for (int i = 0; i < lines.length; i++) ...<Widget>[
-              if (i == 1 && dividerAfterFirst)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 3),
-                  child: Divider(height: 1, thickness: 1, color: rule),
-                )
-              else if (i > 0 && !expand)
-                const SizedBox(height: 2),
-              if (i == lines.length - 1 && gapBeforeLast > 0)
-                SizedBox(height: gapBeforeLast),
-              _SegmentLcdRow(
-                label: lines[i].label,
-                value: lines[i].value,
-                placeholder: lines[i].placeholder,
-                digitWidth: digitWidth,
-                labelSize: labelSize,
-                valueSize:
-                    lines[i].valueSize ??
-                    (emphasizeFirst && i == 0
-                        ? valueSize
-                        : (emphasizeFirst ? valueSize * 0.86 : valueSize)),
-                labelWeight: labelWeight,
-                valueWeight: valueWeight,
-                labelGap: labelGap,
-                tightValues: tightValues,
-                active: active,
-                ghost: ghost,
-                valueUnlit: valueUnlit ?? ghost,
-                labelStroke: labelStroke,
-              ),
-            ],
-          ],
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(innerRadius),
+          child: Padding(padding: glassPadding, child: rows),
         ),
-      ),
-    );
+      );
+    } else {
+      panel = Container(
+        decoration: BoxDecoration(
+          color: frame,
+          borderRadius: BorderRadius.circular(frameRadius),
+          boxShadow: shadows,
+        ),
+        padding: EdgeInsets.all(bezelWidth),
+        child: Container(
+          width: double.infinity,
+          height: expand ? double.infinity : null,
+          padding: glassPadding,
+          decoration: BoxDecoration(
+            color: glass,
+            borderRadius: BorderRadius.circular(glassRadius),
+          ),
+          child: rows,
+        ),
+      );
+    }
 
     final Widget body = expand ? SizedBox.expand(child: panel) : panel;
     if (!showSideNub) {
@@ -379,6 +475,9 @@ class _SegmentLcdRow extends StatelessWidget {
     required this.ghost,
     required this.valueUnlit,
     required this.labelStroke,
+    required this.showGhost,
+    required this.scaleLabels,
+    required this.labelFontFamily,
   });
 
   final String label;
@@ -395,6 +494,9 @@ class _SegmentLcdRow extends StatelessWidget {
   final Color ghost;
   final Color valueUnlit;
   final bool labelStroke;
+  final bool showGhost;
+  final bool scaleLabels;
+  final String labelFontFamily;
 
   String get _liveDigits {
     if (digitWidth > 0) {
@@ -414,10 +516,11 @@ class _SegmentLcdRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final TextStyle labelStyle = TextStyle(
-      fontFamily: 'DSEG14ClassicMini',
+      fontFamily: labelFontFamily,
       fontWeight: labelWeight,
       fontSize: labelSize,
-      height: 1.0,
+      height: 1.05,
+      letterSpacing: labelFontFamily == 'Roboto' ? 0.4 : 0,
       color: active,
     );
     final TextStyle valueStyle = TextStyle(
@@ -435,55 +538,60 @@ class _SegmentLcdRow extends StatelessWidget {
     final String live = _liveDigits;
     final String unlit = _unlitMask;
 
+    Widget labels = Stack(
+      clipBehavior: Clip.none,
+      children: <Widget>[
+        if (showGhost)
+          Text(labelGhost, style: labelStyle.copyWith(color: ghost)),
+        if (labelStroke)
+          Transform.translate(
+            offset: const Offset(0.55, 0),
+            child: Text(label, style: labelStyle),
+          ),
+        Text(label, style: labelStyle),
+      ],
+    );
+    if (scaleLabels) {
+      labels = FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: Alignment.centerLeft,
+        child: labels,
+      );
+    }
+
+    Widget values = Stack(
+      clipBehavior: Clip.none,
+      alignment: Alignment.centerRight,
+      children: <Widget>[
+        if (showGhost)
+          Text(
+            unlit,
+            textAlign: TextAlign.right,
+            maxLines: 1,
+            textHeightBehavior: tightValues ? tightHeight : null,
+            style: valueStyle.copyWith(color: valueUnlit),
+          ),
+        Text(
+          live,
+          textAlign: TextAlign.right,
+          maxLines: 1,
+          textHeightBehavior: tightValues ? tightHeight : null,
+          style: valueStyle,
+        ),
+      ],
+    );
+    values = FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.centerRight,
+      clipBehavior: Clip.none,
+      child: values,
+    );
+
     return Row(
       children: <Widget>[
-        Flexible(
-          flex: 0,
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: Alignment.centerLeft,
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: <Widget>[
-                Text(labelGhost, style: labelStyle.copyWith(color: ghost)),
-                if (labelStroke)
-                  Transform.translate(
-                    offset: const Offset(0.55, 0),
-                    child: Text(label, style: labelStyle),
-                  ),
-                Text(label, style: labelStyle),
-              ],
-            ),
-          ),
-        ),
+        Flexible(flex: 0, child: labels),
         SizedBox(width: labelGap),
-        Expanded(
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: Alignment.centerRight,
-            clipBehavior: Clip.none,
-            child: Stack(
-              clipBehavior: Clip.none,
-              alignment: Alignment.centerRight,
-              children: <Widget>[
-                Text(
-                  unlit,
-                  textAlign: TextAlign.right,
-                  maxLines: 1,
-                  textHeightBehavior: tightValues ? tightHeight : null,
-                  style: valueStyle.copyWith(color: valueUnlit),
-                ),
-                Text(
-                  live,
-                  textAlign: TextAlign.right,
-                  maxLines: 1,
-                  textHeightBehavior: tightValues ? tightHeight : null,
-                  style: valueStyle,
-                ),
-              ],
-            ),
-          ),
-        ),
+        Expanded(child: values),
       ],
     );
   }

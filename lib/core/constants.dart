@@ -12,12 +12,74 @@ class AppBrand {
   static const String name = 'FuelPoint';
   static const String tagline = 'Station Control';
   static const String developer = 'RetroSoft';
-  static const String version = '1.0.0.29';
+  static const String version = '1.0.0.37';
   static const String versionLabel = 'v$version';
 
   /// Newest update first. Each block is numbered from 1.
   static const List<ReleaseNoteUpdate> releaseNoteUpdates =
       <ReleaseNoteUpdate>[
+        ReleaseNoteUpdate(
+          version: '1.0.37',
+          notes: <String>[
+            'Parked fills can stay Pending until you set payment on the Sale banner',
+            'End Shift and handover stay blocked while any sale has no payment method',
+            'Pump LCD and tables cut rupee fractions instead of rounding up',
+            'Shift Report Account table lists newest sales first with a Pend label',
+          ],
+        ),
+        ReleaseNoteUpdate(
+          version: '1.0.35',
+          notes: <String>[
+            'Print and Confirm turn ready as soon as hang-up telemetry arrives',
+            'A 0 L hang-up unlocks the unit with no sale or Confirm hold',
+            'Sale LCD liters and rupees stay in step with each live pump frame',
+            'Peak latch still protects final liters saved, printed, and confirmed',
+          ],
+        ),
+        ReleaseNoteUpdate(
+          version: '1.0.34',
+          notes: <String>[
+            'FDX OK board-reset history by unit and on Shift Report PDF',
+            'Thermal receipts print a clearer amount, liters, and rate block',
+            'Pending Account settle keeps Cash, Udhaar, and Account in sync',
+            'Settlement slips show separate customer and station thermal copies',
+          ],
+        ),
+        ReleaseNoteUpdate(
+          version: '1.0.33',
+          notes: <String>[
+            'Preset fills lock at peak liters so hang-up cannot show a short count',
+            'LCD, database, and receipts use the same latched liters and amount',
+            'Console shows [Telemetry Latch] when trailing packets are ignored',
+          ],
+        ),
+        ReleaseNoteUpdate(
+          version: '1.0.32',
+          notes: <String>[
+            'Pump LCD on Sale shows live liters and rupees with no rolling lag',
+            'Unknown ESP status text no longer freezes liters while rupees update',
+            'Open cash sale grows if more fuel pumps after a false hang-up',
+            'ESP32 sends steadier liters and holds WiFi through short flickers',
+          ],
+        ),
+        ReleaseNoteUpdate(
+          version: '1.0.31',
+          notes: <String>[
+            'Keypad stays locked after hang-up until you press Confirm',
+            'Auto-save writes the real pumped liters when the LCD shows zero',
+            'A new fill before Confirm starts the next sale on that unit',
+            'Recent sales no longer clear if the database is briefly busy',
+          ],
+        ),
+        ReleaseNoteUpdate(
+          version: '1.0.30',
+          notes: <String>[
+            'Direct Sale opens from the Sale screen header',
+            'Settings can hide Current Shift volume and amount cards',
+            'Shift Report Account sales list newest first',
+            'Transfer proof capture shows a live preview before you save',
+          ],
+        ),
         ReleaseNoteUpdate(
           version: '1.0.29',
           notes: <String>[

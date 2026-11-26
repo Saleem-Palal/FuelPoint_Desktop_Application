@@ -190,10 +190,7 @@ class _SettlementReceiptDialog extends StatefulWidget {
 }
 
 class _SettlementReceiptDialogState extends State<_SettlementReceiptDialog> {
-  final GlobalKey _customerKey = GlobalKey();
-  final GlobalKey _stationKey = GlobalKey();
   bool _busy = false;
-  bool _forPrint = false;
 
   @override
   void initState() {
@@ -232,7 +229,6 @@ class _SettlementReceiptDialogState extends State<_SettlementReceiptDialog> {
     }
     setState(() {
       _busy = true;
-      _forPrint = true;
     });
     try {
       final Uint8List customerCopy = await captureReceiptWidget(
@@ -361,17 +357,23 @@ class _SettlementReceiptDialogState extends State<_SettlementReceiptDialog> {
   @override
   Widget build(BuildContext context) {
     final DispensrTokens tokens = DispensrTokens.of(context);
+    final double screenH = MediaQuery.sizeOf(context).height;
+    final double dialogH = (screenH * 0.88).clamp(560, 1200);
     return Dialog(
       backgroundColor: tokens.card,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(tokens.radius20),
       ),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420, maxHeight: 760),
+        constraints: BoxConstraints(
+          minWidth: 380,
+          maxWidth: 420,
+          minHeight: dialogH < 760 ? dialogH : 760,
+          maxHeight: dialogH,
+        ),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
           child: Column(
-            mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               Row(
                 children: <Widget>[
@@ -393,8 +395,9 @@ class _SettlementReceiptDialogState extends State<_SettlementReceiptDialog> {
                 ],
               ),
               const SizedBox(height: 8),
-              Flexible(
+              Expanded(
                 child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
                   child: Column(
                     children: <Widget>[
                       Text(
@@ -409,21 +412,23 @@ class _SettlementReceiptDialogState extends State<_SettlementReceiptDialog> {
                         ),
                       ),
                       const SizedBox(height: 10),
-                      ThermalReceiptCapture(
-                        captureKey: _customerKey,
-                        child: settlementThermalReceipt(
+                      ThermalPaperPreview(
+                        reloadToken: '${widget.settlement.receiptNo}-customer',
+                        caption: 'Customer copy · 80mm thermal paper',
+                        slip: settlementThermalReceipt(
                           widget.settlement,
                           copyBanner: kSettlementCustomerCopy,
-                          forPrint: _forPrint,
+                          forPrint: true,
                         ),
                       ),
                       const SizedBox(height: 16),
-                      ThermalReceiptCapture(
-                        captureKey: _stationKey,
-                        child: settlementThermalReceipt(
+                      ThermalPaperPreview(
+                        reloadToken: '${widget.settlement.receiptNo}-station',
+                        caption: 'Station copy · 80mm thermal paper',
+                        slip: settlementThermalReceipt(
                           widget.settlement,
                           copyBanner: kSettlementStationCopy,
-                          forPrint: _forPrint,
+                          forPrint: true,
                           showFooter: false,
                         ),
                       ),

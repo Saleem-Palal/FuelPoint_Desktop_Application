@@ -34,6 +34,7 @@ class DatabaseHelper {
   static const String tableShifts = 'shifts';
   static const String tableSalesTransactions = 'sales_transactions';
   static const String tableTestMeterLogs = 'test_meter_logs';
+  static const String tableFdxOkLogs = 'fdx_ok_logs';
   static const String tablePurchases = 'purchases';
   static const String tableUnifiedUdhaarLedger = 'unified_udhaar_ledger';
   static const String tableAuditLogs = 'audit_logs';
@@ -71,6 +72,7 @@ class DatabaseHelper {
       'show_manual_keypad_unlock';
   static const String settingShowReceiptPreview = 'show_receipt_preview';
   static const String settingShowRecentSaleEdit = 'show_recent_sale_edit';
+  static const String settingShowShiftPeekKpis = 'show_shift_peek_kpis';
   static const String settingLowStockThresholdLiters =
       'low_stock_threshold_liters';
   static const String settingReceiptFooterText = 'receipt_footer_text';
@@ -230,11 +232,28 @@ class DatabaseHelper {
     await _ensureFuelPrecisionSchema(db);
     await _ensureSalesTransactionDutyIds(db);
     await _ensureTestMeterLogs(db);
+    await _ensureFdxOkLogs(db);
     await _ensureShiftWorkflowSchema(db);
     await _ensureSalesProofImagePath(db);
     await _ensureUnifiedProofImagePath(db);
     await _seedOwnerAccessSettings(db);
     await _purgeLegacyDemoHelpers(db);
+    await _ensureLookupIndexes(db);
+  }
+
+  Future<void> _ensureLookupIndexes(Database db) async {
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_sales_transactions_unit_no '
+      'ON $tableSalesTransactions (UNIT_NO)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_unified_udhaar_customer_id '
+      'ON $tableUnifiedUdhaarLedger (Customer_ID)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_unified_udhaar_tkn '
+      'ON $tableUnifiedUdhaarLedger (TKN)',
+    );
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -392,6 +411,14 @@ CREATE TABLE IF NOT EXISTS $tableUnifiedUdhaarLedger (
   FOREIGN KEY (Customer_ID) REFERENCES $tableCustomers (customer_ID)
 );
 ''');
+    batch.execute(
+      'CREATE INDEX IF NOT EXISTS idx_unified_udhaar_customer_id '
+      'ON $tableUnifiedUdhaarLedger (Customer_ID);',
+    );
+    batch.execute(
+      'CREATE INDEX IF NOT EXISTS idx_unified_udhaar_tkn '
+      'ON $tableUnifiedUdhaarLedger (TKN);',
+    );
 
     batch.execute('''
 CREATE TABLE IF NOT EXISTS $tableAuditLogs (
@@ -663,6 +690,23 @@ CREATE TABLE IF NOT EXISTS $tableTestMeterLogs (
   SHIFT_ID INTEGER
 );
 ''');
+  }
+
+  /// Persists FDX board OK (reset) presses from the Sale floor.
+  Future<void> _ensureFdxOkLogs(Database db) async {
+    await db.execute('''
+CREATE TABLE IF NOT EXISTS $tableFdxOkLogs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  DATE_TIME TEXT NOT NULL,
+  UNIT_NO INTEGER NOT NULL,
+  MANAGER_ID TEXT NOT NULL,
+  SHIFT_ID INTEGER
+);
+''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_fdx_ok_logs_unit_time '
+      'ON $tableFdxOkLogs (UNIT_NO, DATE_TIME);',
+    );
   }
 
   /// LIVE status, session heartbeat, shift notes/meters, owner-elevation audit.
@@ -1687,6 +1731,149 @@ ORDER BY datetime(s.DATE_TIME) DESC, s.TOKEN DESC
     }
   }
 
+  /// Records an FDX board OK press for shift-floor accountability.
+  Future<void> insertFdxOkLog({
+    required int unitId,
+    required String operatorId,
+    int? shiftId,
+    DateTime? at,
+  }) async {
+    try {
+      final Database db = await database;
+      final String manager = operatorId.trim().isEmpty
+          ? 'SYSTEM'
+          : operatorId.trim();
+      await db.insert(tableFdxOkLogs, <String, Object?>{
+        'DATE_TIME': (at ?? DateTime.now()).toIso8601String(),
+        'UNIT_NO': unitId,
+        'MANAGER_ID': manager,
+        'SHIFT_ID': shiftId != null && shiftId > 0 ? shiftId : null,
+      });
+    } catch (error, stack) {
+      debugPrint('DatabaseHelper.insertFdxOkLog failed: $error\n$stack');
+    }
+  }
+
+  /// FDX OK rows tied to one shift primary key, newest last for printed reports.
+  Future<List<Map<String, Object?>>> queryFdxOkLogsByShiftId({
+    required int shiftPk,
+    int? unitId,
+  }) async {
+    try {
+      final Database db = await database;
+      final List<Object?> args = <Object?>[shiftPk];
+      final StringBuffer where = StringBuffer('l.SHIFT_ID = ?');
+      if (unitId != null && unitId > 0) {
+        where.write(' AND l.UNIT_NO = ?');
+        args.add(unitId);
+      }
+      return db.rawQuery('''
+SELECT
+  l.id,
+  l.DATE_TIME,
+  l.UNIT_NO,
+  l.MANAGER_ID,
+  l.SHIFT_ID,
+  m.Manager_name AS operator_name
+FROM $tableFdxOkLogs l
+LEFT JOIN $tableOperators m ON m.manager_ID = l.MANAGER_ID
+WHERE $where
+ORDER BY l.DATE_TIME ASC, l.id ASC
+''', args);
+    } catch (error, stack) {
+      debugPrint(
+        'DatabaseHelper.queryFdxOkLogsByShiftId failed: $error\n$stack',
+      );
+      return const <Map<String, Object?>>[];
+    }
+  }
+
+  /// FDX OK history for one unit, optionally bounded by local calendar days.
+  Future<List<Map<String, Object?>>> queryFdxOkLogs({
+    required int unitId,
+    DateTime? rangeStart,
+    DateTime? rangeEnd,
+  }) async {
+    try {
+      final Database db = await database;
+      final List<Object?> args = <Object?>[unitId];
+      final StringBuffer where = StringBuffer('l.UNIT_NO = ?');
+      if (rangeStart != null) {
+        where.write(' AND l.DATE_TIME >= ?');
+        args.add(rangeStart.toIso8601String());
+      }
+      if (rangeEnd != null) {
+        where.write(' AND l.DATE_TIME <= ?');
+        args.add(rangeEnd.toIso8601String());
+      }
+      return db.rawQuery('''
+SELECT
+  l.id,
+  l.DATE_TIME,
+  l.UNIT_NO,
+  l.MANAGER_ID,
+  l.SHIFT_ID,
+  m.Manager_name AS operator_name
+FROM $tableFdxOkLogs l
+LEFT JOIN $tableOperators m ON m.manager_ID = l.MANAGER_ID
+WHERE $where
+ORDER BY l.DATE_TIME DESC
+''', args);
+    } catch (error, stack) {
+      debugPrint('DatabaseHelper.queryFdxOkLogs failed: $error\n$stack');
+      return const <Map<String, Object?>>[];
+    }
+  }
+
+  /// Grows an unpaid fill after a false hang-up.
+  ///
+  /// Stock was already reduced by [previousLiters]. The extra liters are
+  /// deducted here. A Pending row keeps cash at zero. Returns false when
+  /// the row is not still waiting for a payment method or an old cash save.
+  Future<bool> reviseOpenCashFill({
+    required String token,
+    required double volumeLiters,
+    required double amountPkr,
+    required double previousLiters,
+    required double closingMeter,
+  }) async {
+    try {
+      final Database db = await database;
+      var updated = false;
+      await db.transaction((Transaction txn) async {
+        final int count = await txn.rawUpdate(
+          'UPDATE $tableSalesTransactions SET '
+          'LITERS = ?, AMOUNT = ?, CLOSING_READING = ?, '
+          'CASH_AMOUNT = CASE WHEN PAYMENT_METHOD = ? THEN ? ELSE CASH_AMOUNT END '
+          'WHERE TOKEN = ? AND PAYMENT_METHOD IN (?, ?) '
+          'AND IFNULL(IS_TEST, 0) = 0 AND IFNULL(EDITED, 0) = 0',
+          <Object>[
+            fuelToText(volumeLiters),
+            roundRupees(amountPkr),
+            closingMeter,
+            'Cash',
+            roundRupees(amountPkr),
+            token,
+            'Cash',
+            'Pending',
+          ],
+        );
+        if (count == 0) {
+          return;
+        }
+        updated = true;
+        await _applyStockDelta(
+          txn,
+          parseFuel(previousLiters) - parseFuel(volumeLiters),
+        );
+      });
+      return updated;
+    } catch (error, stack) {
+      debugPrint('DatabaseHelper.reviseOpenCashFill failed: $error\n$stack');
+      rethrow;
+    }
+  }
+
   Future<void> updateSalesTransaction({
     required String token,
     required String? customerName,
@@ -1851,37 +2038,116 @@ ORDER BY datetime(s.DATE_TIME) DESC, s.TOKEN DESC
     }
   }
 
+  /// Saves a waiting transfer. For an Udhaar ticket, an empty Udhaar slice
+  /// removes the customer charge and the payment method can leave Udhaar.
   Future<void> confirmPendingAccount({
     required String token,
     required double receivedAmount,
     double? cashAmount,
     String? paymentMethod,
+    bool adjustUdhaarLedger = false,
   }) async {
     try {
       final Database db = await database;
-      final Map<String, Object?> values = <String, Object?>{
-        'ACCOUNT_AMOUNT': roundRupees(receivedAmount),
-        'PENDING_ACCOUNT': 0,
-      };
-      if (cashAmount != null) {
-        values['CASH_AMOUNT'] = roundRupees(cashAmount);
-      }
-      final String? method = paymentMethod?.trim();
-      if (method != null && method.isNotEmpty) {
-        values['PAYMENT_METHOD'] = method;
-      }
-      final int changed = await db.update(
-        tableSalesTransactions,
-        values,
-        where: 'TOKEN = ?',
-        whereArgs: <Object>[token],
-      );
-      if (changed == 0) {
-        throw StateError('No sale found for token $token');
-      }
+      await db.transaction((Transaction txn) async {
+        final Map<String, Object?> values = <String, Object?>{
+          'ACCOUNT_AMOUNT': roundRupees(receivedAmount),
+          'PENDING_ACCOUNT': 0,
+        };
+        if (cashAmount != null) {
+          values['CASH_AMOUNT'] = roundRupees(cashAmount);
+        }
+        final String? method = paymentMethod?.trim();
+        if (method != null && method.isNotEmpty) {
+          values['PAYMENT_METHOD'] = method;
+        }
+        final int changed = await txn.update(
+          tableSalesTransactions,
+          values,
+          where: 'TOKEN = ?',
+          whereArgs: <Object>[token],
+        );
+        if (changed == 0) {
+          throw StateError('No sale found for token $token');
+        }
+        if (!adjustUdhaarLedger) {
+          return;
+        }
+        final bool keepUdhaar =
+            method != null &&
+            method.toLowerCase() == PaymentMethod.udhaar.label.toLowerCase();
+        await _applyUdhaarCreditAfterPendingConfirm(
+          txn,
+          token: token,
+          keepUdhaar: keepUdhaar,
+        );
+      });
     } catch (error, stack) {
       debugPrint('DatabaseHelper.confirmPendingAccount failed: $error\n$stack');
       rethrow;
+    }
+  }
+
+  /// Rewrites the customer charge after an Udhaar pending confirm. A zero
+  /// Udhaar slice deletes the charge so it is not left on the customer.
+  Future<void> _applyUdhaarCreditAfterPendingConfirm(
+    Transaction txn, {
+    required String token,
+    required bool keepUdhaar,
+  }) async {
+    final List<Map<String, Object?>> existing = await txn.query(
+      tableUnifiedUdhaarLedger,
+      where: "TKN = ? AND TYPE = 'SALE'",
+      whereArgs: <Object>[token],
+    );
+    if (!keepUdhaar) {
+      for (final Map<String, Object?> row in existing) {
+        await _deleteUnifiedSaleAndRecompute(txn, row);
+      }
+      return;
+    }
+    final List<Map<String, Object?>> sales = await txn.query(
+      tableSalesTransactions,
+      columns: const <String>['AMOUNT', 'CASH_AMOUNT', 'ACCOUNT_AMOUNT'],
+      where: 'TOKEN = ?',
+      whereArgs: <Object>[token],
+      limit: 1,
+    );
+    if (sales.isEmpty || existing.isEmpty) {
+      return;
+    }
+    final Map<String, Object?> sale = sales.first;
+    final int credit = udhaarCreditRupees(
+      saleAmount: _asDouble(sale['AMOUNT']),
+      cashAmount: _asDouble(sale['CASH_AMOUNT']),
+      accountAmount: _asDouble(sale['ACCOUNT_AMOUNT']),
+    );
+    final String customerId = '${existing.first['Customer_ID'] ?? ''}'.trim();
+    if (credit <= 0) {
+      for (final Map<String, Object?> row in existing) {
+        await _deleteUnifiedSaleAndRecompute(txn, row);
+      }
+      return;
+    }
+    await txn.update(
+      tableUnifiedUdhaarLedger,
+      <String, Object?>{'AMOUNT': credit, 'UDHAAR': credit},
+      where: 'PRIMARY_KEY = ?',
+      whereArgs: <Object>['${existing.first['PRIMARY_KEY'] ?? ''}'],
+    );
+    for (final Map<String, Object?> extra in existing.skip(1)) {
+      final String primaryKey = '${extra['PRIMARY_KEY'] ?? ''}';
+      if (primaryKey.isEmpty) {
+        continue;
+      }
+      await txn.delete(
+        tableUnifiedUdhaarLedger,
+        where: 'PRIMARY_KEY = ?',
+        whereArgs: <Object>[primaryKey],
+      );
+    }
+    if (customerId.isNotEmpty) {
+      await _recomputeUnifiedRemaining(txn, customerId);
     }
   }
 
@@ -1908,6 +2174,23 @@ ORDER BY datetime(s.DATE_TIME) DESC, s.TOKEN DESC
     } catch (error, stack) {
       debugPrint(
         'DatabaseHelper.updateSaleProofImagePath failed: $error\n$stack',
+      );
+      rethrow;
+    }
+  }
+
+  /// Sales whose payment method has not been chosen yet.
+  Future<List<Map<String, Object?>>> queryPendingPaymentSales() async {
+    try {
+      final Database db = await database;
+      return db.rawQuery(
+        "$_salesSelectSql WHERE s.PAYMENT_METHOD = 'Pending' "
+        'AND COALESCE(s.IS_TEST, 0) = 0 '
+        'ORDER BY datetime(s.DATE_TIME) DESC, s.TOKEN DESC',
+      );
+    } catch (error, stack) {
+      debugPrint(
+        'DatabaseHelper.queryPendingPaymentSales failed: $error\n$stack',
       );
       rethrow;
     }

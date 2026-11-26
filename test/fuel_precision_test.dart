@@ -83,16 +83,16 @@ void main() {
       expect(FuelFormatter.formatVolume(10.999), '10.99 Ltr');
     });
 
-    test('rupees round to a whole number', () {
+    test('rupees drop the fraction instead of rounding', () {
       expect(FuelFormatter.lcdAmount(10.4), '10');
-      expect(FuelFormatter.lcdAmount(10.5), '11');
-      expect(FuelFormatter.formatCurrency(1234.6), 'Rs. 1,235');
+      expect(FuelFormatter.lcdAmount(10.9), '10');
+      expect(FuelFormatter.formatCurrency(1234.6), 'Rs. 1,234');
     });
 
-    test('live dispenser amount is whole rupees with no decimal places', () {
-      expect(FuelFormatter.lcdDispenserAmount(6618.50), '6619');
+    test('live dispenser amount cuts paisa and does not round', () {
+      expect(FuelFormatter.lcdDispenserAmount(6618.50), '6618');
       expect(FuelFormatter.lcdDispenserAmount(10.4), '10');
-      expect(FuelFormatter.lcdDispenserAmount(10.5), '11');
+      expect(FuelFormatter.lcdDispenserAmount(10.9), '10');
     });
   });
 }

@@ -1102,6 +1102,39 @@ class _SaleFloorCardState extends ConsumerState<_SaleFloorCard> {
                 ),
               ),
             ),
+            SwitchListTile.adaptive(
+              contentPadding: EdgeInsets.zero,
+              value: settings.showShiftPeekKpis,
+              activeThumbColor: tokens.good,
+              onChanged: widget.enabled
+                  ? (bool value) {
+                      unawaited(
+                        ref
+                            .read(settingsProvider.notifier)
+                            .setShowShiftPeekKpis(value),
+                      );
+                    }
+                  : null,
+              title: Text(
+                'Show shift volume and amount cards',
+                style: TextStyle(
+                  fontFamily: 'Roboto',
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                  color: tokens.ink,
+                ),
+              ),
+              subtitle: Text(
+                'On by default. When off, the Sale screen hides Current Shift '
+                'Total Volume Dispensed and Total Amount. Direct Sale stays '
+                'in the Sale Screen header.',
+                style: TextStyle(
+                  fontFamily: 'Roboto',
+                  fontSize: 11,
+                  color: tokens.inkMuted,
+                ),
+              ),
+            ),
             const SizedBox(height: 4),
             Text(
               'Low stock alert',

@@ -1,0 +1,45 @@
+---
+alwaysApply: true
+---
+1. Whenever you write or modify a function, add a concise block comment above it explaining in simple, non-technical business logic what it does and why it was changed.
+2. Reuse components instead of repeating UI code  
+3. Fix root causes instead of patching symptoms  
+
+# FuelPoint Desktop - `.cursorrules`
+
+## 1. Workflow & Architecture
+- **Plan Before Coding:** For any non-trivial feature, telemetry state change, or database migration, define expected behavior, edge cases, and failure modes upfront.
+- **Strict Layer Separation:** Keep business logic and telemetry parsing strictly out of UI widgets. 
+  - *UI Layer:* Presentation screens, Riverpod state providers, and desktop components.
+  - *Domain/Data Layer:* SQLite repositories, type decoders (`type33_decoder.dart`), and ESC/POS spoolers.
+  - *Hardware Layer:* ESP32/ESP-01 network sockets and telemetry handlers.
+- **Dependency Isolation:** Avoid tightly coupling network sockets, local SQLite storage, and UI reactive state.
+
+## 2. Flutter Desktop UI & Performance
+- **Granular State Watching:** Never watch large workspace objects when a simple boolean or specific primitive will suffice. Use `.select()` on providers (e.g., `ref.watch(shiftWorkspaceProvider.select((s) => s.activeShift?.isOpen == true))`) to prevent whole-screen rebuilds.
+- **Off-Main-Thread Processing:** Heavy operations—such as image decoding, contrast/gamma adjustment, dithering, and receipt rasterization—MUST run off the main UI thread using `compute()` or background isolates.
+- **Smooth UI Responsiveness:** Keep button-busy locks active during async database writes and network posts to prevent duplicate entries and UI freezes.
+
+## 3. Hardware & Telemetry Reliability
+- **Data Parity & Precision:** Read raw ESP32 telemetry registers (liters, amounts, rates) as integer cents and divide by 100 explicitly. Never rely on floating-point division that introduces rounding drift or short liter counts.
+- **Hysteresis & Watchdogs:** Enforce strict debounce and grace periods (e.g., 5-second Wi-Fi socket drop delay before the offline banner, 500ms hang-up filters) to filter out transient network jitter and prevent false offline banners or phantom disconnections.
+- **Defensive Packet Handling:** Latch final sale numbers upon completion status transitions so trailing idle or glitch frames (e.g., random stray amounts) cannot overwrite committed sales on the live display.
+
+## 4. Local Database & State Integrity
+- **Graceful Failures:** If a SQLite query or background reload fails, log the exception and retain the last known good state in memory rather than wiping lists to empty arrays (`[]`).
+- **Atomic Operations:** Ensure financial transactions, shift closures, and inventory adjustments commit safely with proper busy-locks preventing concurrent race conditions.
+- **Index Optimization:** Maintain composite database indexes on high-frequency lookup columns (`UNIT_NO`, `Customer_ID`, `DATE_TIME`) to ensure sub-millisecond query performance during heavy station shifts.
+
+## 5. Code Quality & Maintainability
+- **Simplicity First:** Write straightforward, readable, and beginner-friendly Dart code. Avoid over-engineered abstractions or complex generic factories.
+- **Mandatory Explanatory Comments:** Every non-obvious telemetry rule, hardware state machine check, or database query MUST include a clear comment explaining the *why* behind the logic.
+- **Zero Quick Hacks:** Fix root causes rather than patching symptoms. Never bypass error handling or leave empty catch blocks.
+- Whenever you write or modify a function, add a concise block comment above it explaining in simple, non-technical business logic what it does and why it was changed.
+
+## 6. Code & Widget Reusability Standards
+- **Component-Driven UI:** Never duplicate UI structures across screens. Extract repeating elements—such as dispenser bay cards, telemetry status badges, and stat summary boxes—into standalone, reusable stateless widgets (e.g., `DispenserBayCard`, `TelemetryMetricRow`).
+- **Shared Action Wrappers:** Standardize interactive elements. Use shared custom components for buttons with built-in busy-locks and loading states to prevent duplicate database commits across different screens.
+- **Centralized Logic & Services:** Keep core business logic modular and reusable:
+  - Telemetry decoding (`type33_decoder.dart`) must remain a pure, reusable function that can be tested independently of UI and hardware sockets.
+  - Database queries and print spooling must be centralized in dedicated service files, never written inline inside UI button callbacks.
+- **Parametrized Dialogs:** Use reusable modal templates for confirmation prompts, proof captures, and shift reports rather than building custom UI layouts from scratch for every workflow.

@@ -1,49 +1,51 @@
 /**
  * Board: ESP32 Dev Module / 38-pin
+ * Pin map (do not change unless asked): ESP32_GPIO_PIN_GUIDE.md in this folder.
  * USB Serial monitor: 115200 on UART0 (GPIO1 TX / GPIO3 RX on-chip — tied to CP2102).
  * Do NOT wire FDX to GPIO1/3: the USB bridge loads those pins; uart=STALL rx/s=0.
  *
  * --- Power rails (station harness) ---
- * Right rail: 5 V from LM2596 (MAX98357 VIN, etc.)
- * Left rail:  3.3 V (INMP441 VDD, relay VCC per notes below)
+ * Right rail: 5 V from LM2596 (MAX98357 VIN)
+ * Left rail:  3.3 V (INMP441 VDD)
  * Ground rail: common GND for all modules and FDX.
  *
- * --- MAX98357A I2S amplifier (4 Ω 5 W speaker, +/− direct to amp outputs) ---
- * VIN  -> 5 V right rail (LM2596)
- * GND  -> ground rail
- * DIN  -> GPIO 22 (data)
- * LRC  -> GPIO 26 (word / LR clock)
- * BCLK -> GPIO 27 (bit clock)
- *
- * --- INMP441 MEMS microphone ---
+ * --- INMP441 MEMS microphone (audio input) ---
  * VDD  -> 3.3 V left rail
  * GND  -> ground rail
  * L/R  -> ground rail (left channel)
  * SD   -> GPIO 32 (data)
- * WS   -> GPIO 25 (word select)
+ * WS   -> GPIO 25 (clock)
  * SCK  -> GPIO 33 (bit clock)
  *
- * --- Helper talk (PTT), half-duplex with intercom above ---
+ * --- MAX98357A I2S amplifier (audio output, 4 ohm 5 W speaker) ---
+ * VIN  -> 5 V right rail (LM2596)
+ * GND  -> ground rail
+ * DIN  -> GPIO 22 (data)
+ * LRC  -> GPIO 26 (clock)
+ * BCLK -> GPIO 27 (bit clock)
+ * OUT+ / OUT− -> speaker terminals directly
+ *
+ * --- Push-to-talk button ---
  * Leg 1 -> GPIO 18 (INPUT_PULLUP; pressed = LOW)
  * Leg 2 -> ground rail
  *
- * --- FDX telemetry / keypad (4800 8N1 on UART2 — see UART2_*_PIN below) ---
- * GPIO 14 (UART2 RX) <- FDX TX   (pump TX must land on ESP RX — swap = STALL / 0/0)
- * GPIO 15 (UART2 TX) -> FDX RX   (optional; live telemetry works RX-only)
- * GND                <-> FDX GND
- * Alternates if one GPIO is damaged: 16/17 (legacy harness), never 1/3 on USB DevKit.
- * ESP-01 style header labels are the ESP module pins, not the pump MCU pin names.
+ * --- Telemetry and keypad relay (4800 8N1 on UART2) ---
+ * GPIO 16 RX <- FDX TX
+ * GPIO 17 TX -> FDX RX
+ * GPIO 4     -> keypad relay VIN (LOCK = LOW, UNLOCK = HIGH)
+ * Never use GPIO 1/3 for FDX. Those pins are the USB serial port.
+ * A complete '<' ... '>' frame is decoded and sent on Wi-Fi in that same read.
  *
- * --- Keypad lock relay ---
- * GPIO 4 -> relay IN (LOCK = LOW, UNLOCK = HIGH on active-LOW Songle-style modules).
- * Relay VCC from 3.3 V left rail, not 5 V, or the green IN LED may never turn off.
+ * --- FDX reset relay ---
+ * GPIO 21 -> reset relay VIN. Relay VCC is 5 V. Not an opto.
+ * Idle: pin disconnected (INPUT, no pull-up, no pull-down).
+ * Driving this pin high or low holds the FDX reset button in.
+ * A reset command drives LOW for 3 s, then the pin is disconnected again.
+ * Open the pin once at boot and once when that press ends. Opening it on
+ * every loop holds reset on some relays, and the pump then stops sending.
  *
- * --- Buzzer ---
+ * --- Buzzer (already on this board; do not move) ---
  * GPIO 5 -> buzzer + ; buzzer − -> GND
- * (Chirp while waiting for Confirm; solid if live-shift comms lost.)
- *
- * --- FDX reset relay (optional; firmware GPIO 21) ---
- * Active-LOW hold: OUTPUT LOW ~3 s on reset command, then float INPUT.
  *
  * Wi-Fi: station SSID (see WIFI_SSID / prefs)
  * Flutter: ws://192.168.0.1x0:81/   (x = UNIT_ID)
@@ -52,7 +54,7 @@
  */
 
 #ifndef UNIT_ID
-#define UNIT_ID 1
+#define UNIT_ID 4
 #endif
 
 #include <Arduino.h>
@@ -61,6 +63,8 @@
 #include <WebSocketsServer.h>
 #include <WiFi.h>
 #include <ctype.h>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
 #include <esp_task_wdt.h>
 #include <esp_wifi.h>
 #include <ESP_I2S.h>
@@ -69,8 +73,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *WIFI_SSID = "Ufone_006";
-static const char *WIFI_PASS = "sadam_palal";
+static const char *WIFI_SSID = "System";
+static const char *WIFI_PASS = "2658305@nadir";
 static char wifiSsid[33];
 static char wifiPass[65];
 static bool wifiAnnouncePending = false;
@@ -79,20 +83,21 @@ static bool wifiConsumeText(const String &raw);
 
 static const uint32_t USB_BAUD = 115200;
 static const uint32_t UART2_BAUD = 4800;
-static const int UART2_RX_PIN = 14;  // FDX TX -> ESP RX (not 1/3 — USB-UART DevKit)
-static const int UART2_TX_PIN = 15;  // ESP TX -> FDX RX
-static const int RELAY_PIN = 4;
-static const int BUZZER_PIN = 5;
-static const int FDX_RESET_PIN = 21;
+// Fixed harness. See ESP32_GPIO_PIN_GUIDE.md. Do not renumber unless asked.
+static const int UART2_RX_PIN = 14;  // GPIO 16 RX <- FDX TX
+static const int UART2_TX_PIN = 17;  // GPIO 17 TX -> FDX RX
+static const int RELAY_PIN = 4;      // GPIO 4 -> keypad relay VIN
+static const int BUZZER_PIN = 5;     // GPIO 5 buzzer; do not move
+static const int FDX_RESET_PIN = 21; // GPIO 21 -> FDX reset relay VIN
 static const uint32_t FDX_RESET_HOLD_MS = 3000;
 // true  = IN LOW  locks keypad (most Songle "low-level trigger" boards)
 // false = IN HIGH locks keypad (jumper set to H)
 static const bool RELAY_ACTIVE_LOW = true;
 static const uint32_t BUZZER_CYCLE_MS = 850;
 
-static const uint32_t HEARTBEAT_LOCK_MS = 3000;
-static const uint32_t UART_STALE_MS = 5000;
-static const uint32_t WIFI_RETRY_MS = 8000;
+static const uint32_t HEARTBEAT_LOCK_MS = 12000;
+static const uint32_t UART_STALE_MS = 12000;
+static const uint32_t WIFI_RETRY_MS = 5000;
 static const uint32_t TICK_MS = 1000;
 static const uint32_t LIVE_SNAP_MS = 1000;
 static const size_t RX_MAX = 4096;
@@ -107,6 +112,7 @@ Preferences prefs;
 String rxBuf;
 bool haveLive = false;
 bool wasPumping = false;
+uint32_t wifiDownSinceMs = 0;
 bool keypadLocked = true;
 bool saleAwaitingConfirm = false;
 bool shiftLive = false;
@@ -287,30 +293,61 @@ static void setKeypadLocked(bool locked) {
 
 static void applySessionLock() { setKeypadLocked(keypadShouldLock()); }
 
-static void fdxResetRelease() {
+static uint32_t fdxResetQuietUntilMs = 0;
+
+// Lets the FDX reset button go. This 5 V relay holds the button in when
+// the pin is driven high or low, so idle leaves the pin disconnected.
+// Open it once at boot and once when a reset press ends. Doing this on
+// every loop can hold the pump in reset, so the UART goes quiet.
+static void fdxResetHoldOff() {
   pinMode(FDX_RESET_PIN, INPUT);
+  gpio_hold_dis((gpio_num_t)FDX_RESET_PIN);
+  gpio_pullup_dis((gpio_num_t)FDX_RESET_PIN);
+  gpio_pulldown_dis((gpio_num_t)FDX_RESET_PIN);
+  gpio_set_direction((gpio_num_t)FDX_RESET_PIN, GPIO_MODE_INPUT);
+}
+
+// Presses the FDX reset button, or keeps it released after the hold.
+static void fdxResetRelease() {
+  fdxResetHoldOff();
   fdxResetActive = false;
+  wasPumping = false;
+  noSaleFromType37 = false;
+  // The head reboots and can emit one splash frame. That is not a sale.
+  fdxResetQuietUntilMs = millis() + FDX_RESET_HOLD_MS;
 }
 
 static void fdxResetBegin() {
   if (fdxResetActive) {
     return;
   }
+  wasPumping = false;
   pinMode(FDX_RESET_PIN, OUTPUT);
   digitalWrite(FDX_RESET_PIN, LOW);
   fdxResetActive = true;
   fdxResetStartedMs = millis();
-  Serial.println("GPIO21 reset hold start");
+  Serial.println("GPIO21 reset pressed LOW");
 }
 
+// True while the button is held and while the head is still rebooting.
+static bool fdxResetMuted() {
+  if (fdxResetActive) {
+    return true;
+  }
+  return fdxResetQuietUntilMs != 0 &&
+         (int32_t)(fdxResetQuietUntilMs - millis()) > 0;
+}
+
+// Watches a reset press and lets the button go after 3 seconds. While no
+// reset is in progress the pin is left alone, so a sensitive relay cannot
+// be clicked into holding the pump reset button down.
 static void serviceFdxReset() {
   if (!fdxResetActive) {
-    pinMode(FDX_RESET_PIN, INPUT);
     return;
   }
   if ((millis() - fdxResetStartedMs) >= FDX_RESET_HOLD_MS) {
     fdxResetRelease();
-    Serial.println("GPIO21 reset hold end");
+    Serial.println("GPIO21 reset released, pin open");
   }
 }
 
@@ -445,6 +482,8 @@ static void appendTokenLogLine(const String &line) {
   rewriteTokenLog(kept);
 }
 
+// Saves this fill for the app. Liters come from the frames while fuel was
+// flowing. The idle screen still shows the previous fill after a hang-up.
 static void enqueueTokenSale() {
   const uint32_t token = tokenForSequence(nextSequence);
   if (tokenLogHas(token)) {
@@ -617,23 +656,27 @@ static void sendHello(uint8_t client) {
   webSocket.sendTXT(client, hello.c_str());
 }
 
+// Empty hang-up: unlock path stays clear and the app does not wait to confirm.
 static void onZeroHangup() {
   saleAwaitingConfirm = false;
   noSaleFromType37 = false;
+  wasPumping = false;
   lastPumpingVolumeCents = 0;
   clearLiveSnapshot();
   applySessionLock();
   broadcastJson(buildTelemetryJson("NO_SALE", lastTxId));
-  Serial.printf("hang-up 0 L (idle LCD last sale) — no lock/buzzer gpio4=%s\n",
+  Serial.printf("[Telemetry] hang-up 0 L — no lock gpio4=%s\n",
                 digitalRead(RELAY_PIN) ? "HIGH" : "LOW");
 }
 
+// Pumping just stopped. The idle screen still shows the previous fill, so
+// a hang-up under 0.01 L uses the liters seen while status was pumping.
 static void onPumpingIdleEdge() {
-  // Idle Type-33 redisplays the last sale. Use last pumping liters, not LCD.
   const bool zeroHangup =
       noSaleFromType37 || lastPumpingVolumeCents < ZERO_VOLUME_CENTS;
-  Serial.printf("pumping->idle lastPump=%ld idle=%ld %s\n", lastPumpingVolumeCents,
-                volumeCents, zeroHangup ? "NO_SALE" : "SALE");
+  Serial.printf("[Telemetry] pumping->idle lastPump=%ld idle=%ld %s\n",
+                lastPumpingVolumeCents, volumeCents,
+                zeroHangup ? "NO_SALE" : "SALE");
   if (zeroHangup) {
     onZeroHangup();
     return;
@@ -645,6 +688,7 @@ static void onPumpingIdleEdge() {
   broadcastJson(buildTelemetryJson("SALE_COMPLETE", lastTxId));
 }
 
+// Decode one finished Type-33 and hand it to the app before the next byte.
 static bool decodeType33(const String &payload) {
   if (payload.length() != 33) {
     return false;
@@ -687,7 +731,10 @@ static bool decodeType33(const String &payload) {
   haveLive = true;
   lastValidFrameMs = millis();
 
-  const bool pumpingNow = (status[0] == '5');
+  // Status 5 means fuel is flowing. Remember those liters, and drop that
+  // memory on the next frame that is not pumping. One bad pumping frame
+  // then cannot turn the leftover idle screen into a sale.
+  const bool pumpingNow = (st == '5');
   if (pumpingNow) {
     if (!wasPumping) {
       lastPumpingVolumeCents = 0;
@@ -704,6 +751,8 @@ static bool decodeType33(const String &payload) {
   return true;
 }
 
+// Flag 6 means the nozzle was hung up with no fuel. During a fill, only
+// mark it and let the pumping-stop check decide. Otherwise publish the hang-up now.
 static bool decodeType37(const String &payload) {
   if (payload.length() != 37) {
     return false;
@@ -742,6 +791,11 @@ static void routePayload(String payload) {
   // Any complete <...> frame means the FDX UART is talking. LCD decode
   // can still fail (spaces stripped, Type-29 vs 30, non-digits).
   lastValidFrameMs = millis();
+  // A head held in reset, or just coming out of it, can send a splash
+  // such as 1000 rupees and 3.35 L. That is not a customer sale.
+  if (fdxResetMuted()) {
+    return;
+  }
   switch (payload.length()) {
     case 33:
       decodeType33(payload);
@@ -790,20 +844,34 @@ static void ingestChunk(const char *data, size_t len) {
   }
 }
 
+// Takes every byte the pump sends on GPIO 16 and marks the FDX board connected.
+// A timed bulk read uses 0 FreeRTOS ticks at 2 ms, returns nothing, and the
+// app then says the board is unplugged while the frames are still in the UART.
 static void readUart2() {
   size_t got = 0;
+  char tmp[128];
+  size_t n = 0;
   while (Serial2.available() > 0 && got < UART_BYTES_PER_LOOP) {
-    esp_task_wdt_reset();
-    char tmp[256];
-    const int n = Serial2.readBytes(tmp, sizeof(tmp));
-    if (n <= 0) {
+    const int c = Serial2.read();
+    if (c < 0) {
       break;
     }
-    lastUartRxMs = millis();
-    uartRxBytesWindow += (uint32_t)n;
-    got += (size_t)n;
-    ingestChunk(tmp, (size_t)n);
+    tmp[n++] = (char)c;
+    got++;
+    if (n == sizeof(tmp)) {
+      esp_task_wdt_reset();
+      lastUartRxMs = millis();
+      uartRxBytesWindow += (uint32_t)n;
+      ingestChunk(tmp, n);
+      n = 0;
+    }
   }
+  if (n == 0) {
+    return;
+  }
+  lastUartRxMs = millis();
+  uartRxBytesWindow += (uint32_t)n;
+  ingestChunk(tmp, n);
 }
 
 static void handleCommand(const String &raw) {
@@ -897,6 +965,12 @@ static void handleCommand(const String &raw) {
   if (t.indexOf("SET_KEYPAD_LOCK") >= 0) {
     const bool lock = t.indexOf("\"lock\":true") >= 0 ||
                       t.indexOf("\"lock\": true") >= 0;
+    if (!lock && saleAwaitingConfirm) {
+      // Hang-up wait owns the keypad. Only CONFIRM may unlock.
+      applySessionLock();
+      broadcastJson(buildTelemetryJson("TELEMETRY", lastTxId));
+      return;
+    }
     operatorLock = lock;
     if (!lock) {
       shiftLive = true;
@@ -914,13 +988,15 @@ static void handleCommand(const String &raw) {
 // Half-duplex intercom. Speaker write matches the walkie-talkie:
 // 16 kHz 16-bit stereo, sample * speaker / 100, 100 = full level.
 // Operator PCM is not noise-gated. Frames stay 0xA1 out and 0xA2 in.
-static const int IC_MIC_SD = 32;
-static const int IC_MIC_WS = 25;
-static const int IC_MIC_SCK = 33;
-static const int IC_SPK_DIN = 22;
-static const int IC_SPK_LRC = 26;
-static const int IC_SPK_BCLK = 27;
-static const int IC_PTT_PIN = 18;
+// Fixed harness. See ESP32_GPIO_PIN_GUIDE.md. Do not renumber unless asked.
+static const int IC_MIC_SD = 32;    // INMP441 SD  -> GPIO 32
+static const int IC_MIC_WS = 25;    // INMP441 WS  -> GPIO 25
+static const int IC_MIC_SCK = 33;   // INMP441 SCK -> GPIO 33
+static const int IC_SPK_DIN = 22;   // MAX98357 DIN  -> GPIO 22
+static const int IC_SPK_LRC = 26;   // MAX98357 LRC  -> GPIO 26
+static const int IC_SPK_BCLK = 27;  // MAX98357 BCLK -> GPIO 27
+static const int IC_PTT_PIN = 18;   // PTT leg 1 -> GPIO 18
+// Bit shift for the mic word. This is not GPIO 16.
 static const int IC_MIC_SHIFT = 16;
 static const uint32_t IC_RATE = 16000;
 static const int IC_SAMPLES = 320;
@@ -1250,16 +1326,20 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length)
   }
 }
 
+// Opens the pump UART on GPIO 16 RX and GPIO 17 TX.
+// Those pads are RTC pins. A pull-up call after begin() steals GPIO 16
+// from the UART, so the app sees no pump data and says the board is down.
 static void beginUart2() {
+  rtc_gpio_deinit((gpio_num_t)UART2_RX_PIN);
+  rtc_gpio_deinit((gpio_num_t)UART2_TX_PIN);
   Serial2.setRxBufferSize(1024);
   Serial2.begin(UART2_BAUD, SERIAL_8N1, UART2_RX_PIN, UART2_TX_PIN);
-  Serial2.setTimeout(2);
   rxBuf = "";
   Serial.printf(
       "UART2 FDX 4800 8N1  RX GPIO%d <- pump TX   TX GPIO%d -> pump RX\n",
       UART2_RX_PIN, UART2_TX_PIN);
   Serial.println(
-      "Watch: uart=FDX rx/s>0 when linked. STALL + rx/s=0 = wiring/GND/pin, not app.");
+      "Watch: uart=FDX rx/s>0 when linked. STALL + rx/s=0 = wiring/GND, not the app.");
 }
 
 static void fillMacId() {
@@ -1313,8 +1393,8 @@ static void loadWifiPrefs() {
 
 static void applyStaAddress() {
   if (wifiIsStation()) {
-    IPAddress ip(192, 168, 1, 1 + (10 * UNIT_ID));
-    IPAddress gw(192, 168, 1, 1);
+    IPAddress ip(192, 168, 0, 100 + (10 * UNIT_ID));
+    IPAddress gw(192, 168, 0, 100);
     IPAddress mask(255, 255, 255, 0);
     WiFi.config(ip, gw, mask);
     return;
@@ -1359,6 +1439,7 @@ static void announceWifi(const char *ip) {
   }
 }
 
+// Drops the old link and joins the saved router immediately.
 static void joinWifiNow() {
   stopWebSocket();
   WiFi.disconnect(false, false);
@@ -1426,10 +1507,13 @@ static void startWifi() {
   lastWifiTryMs = millis();
 }
 
+// Joins the router the moment Wi-Fi drops, then retries every 5 seconds.
 static void ensureWifi() {
   const wl_status_t st = WiFi.status();
+  const uint32_t now = millis();
   if (st == WL_CONNECTED) {
-    lastWifiOkMs = millis();
+    wifiDownSinceMs = 0;
+    lastWifiOkMs = now;
     fillMacId();
     startWebSocket();
     if (wifiAnnouncePending) {
@@ -1438,26 +1522,27 @@ static void ensureWifi() {
     }
     return;
   }
-  stopWebSocket();
-  const uint32_t now = millis();
-  // Still associating — do not kick STA. If it hangs, begin() again below.
+  if (wifiDownSinceMs == 0) {
+    wifiDownSinceMs = now;
+    Serial.printf("[wifi] down, join now %s\n", wifiSsid);
+    joinWifiNow();
+    return;
+  }
+  // This attempt is still associating. Do not start another one yet.
   if (st == WL_IDLE_STATUS && (now - lastWifiTryMs) < WIFI_RETRY_MS) {
     return;
   }
   if (now - lastWifiTryMs < WIFI_RETRY_MS) {
     return;
   }
-  lastWifiTryMs = now;
-  Serial.printf("[wifi] status=%d join %s\n", (int)st, wifiSsid);
-  WiFi.setSleep(false);
-  WiFi.setAutoReconnect(true);
-  WiFi.disconnect(false, false);
-  applyStaAddress();
-  WiFi.begin(wifiSsid, wifiPass);
+  Serial.printf("[wifi] status=%d retry %s\n", (int)st, wifiSsid);
+  joinWifiNow();
 }
 
 void setup() {
-  pinMode(FDX_RESET_PIN, INPUT);
+  fdxResetHoldOff();
+  // Splash frames while the head comes out of reset are not a sale.
+  fdxResetQuietUntilMs = millis() + FDX_RESET_HOLD_MS;
   pinMode(RELAY_PIN, OUTPUT);
   pinMode(BUZZER_PIN, OUTPUT);
   writeBuzzer(false);

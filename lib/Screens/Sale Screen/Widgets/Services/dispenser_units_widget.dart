@@ -13,6 +13,7 @@ import '../../../../features/station/presentation/station_providers.dart';
 import '../../../../utils/fuel_formatter.dart';
 import 'confirm_payment_dialog.dart';
 import 'esp_last_ten_dialog.dart';
+import 'fdx_ok_history_dialog.dart';
 import 'fuel_nozzle_graphic.dart';
 import 'helper_duty_dialog.dart';
 import 'unit_intercom_bar.dart';
@@ -618,6 +619,17 @@ class _Header extends ConsumerWidget {
                         );
                       },
                     ),
+                    const SizedBox(width: 2),
+                    _LinkIconButton(
+                      tooltip: 'FDX OK history',
+                      icon: Icons.restart_alt,
+                      tokens: tokens,
+                      onPressed: () {
+                        unawaited(
+                          showFdxOkHistoryDialog(context, unitId: data.unitId),
+                        );
+                      },
+                    ),
                     const SizedBox(width: 6),
                     DsStatusPill(
                       label: 'Token#${formatTokenNo(nextToken)}',
@@ -849,110 +861,33 @@ class _LcdWithNozzle extends ConsumerStatefulWidget {
   ConsumerState<_LcdWithNozzle> createState() => _LcdWithNozzleState();
 }
 
-class _LcdWithNozzleState extends ConsumerState<_LcdWithNozzle>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _roll;
-  double _fromAmount = 0;
-  double _toAmount = 0;
-  double _fromLiters = 0;
-  double _toLiters = 0;
-  DateTime _lastSampleAt = DateTime.now();
-
-  @override
-  void initState() {
-    super.initState();
-    _roll = AnimationController(vsync: this);
-    final LiveUnitLcd live = ref.read(liveUnitLcdProvider(widget.unitId));
-    _fromAmount = _toAmount = live.amountPkr;
-    _fromLiters = _toLiters = live.volumeLiters;
-  }
-
-  @override
-  void dispose() {
-    _roll.dispose();
-    super.dispose();
-  }
-
-  double _shown(double from, double to) {
-    if (!_roll.isAnimating) {
-      return to;
-    }
-    return from + (to - from) * _roll.value;
-  }
-
-  void _retarget(LiveUnitLcd next) {
-    if (next.status == DispenserRunState.rupeesPreset ||
-        next.status == DispenserRunState.litersPreset) {
-      _fromAmount = _toAmount = next.amountPkr;
-      _fromLiters = _toLiters = next.volumeLiters;
-      _roll.stop();
-      return;
-    }
-    final double nowAmount = _shown(_fromAmount, _toAmount);
-    final double nowLiters = _shown(_fromLiters, _toLiters);
-    if (nowAmount == next.amountPkr && nowLiters == next.volumeLiters) {
-      return;
-    }
-    final DateTime now = DateTime.now();
-    int ms = now.difference(_lastSampleAt).inMilliseconds;
-    if (ms < 80) {
-      ms = 80;
-    } else if (ms > 150) {
-      ms = 150;
-    }
-    _lastSampleAt = now;
-    _fromAmount = nowAmount;
-    _toAmount = next.amountPkr;
-    _fromLiters = nowLiters;
-    _toLiters = next.volumeLiters;
-    _roll
-      ..duration = Duration(milliseconds: ms)
-      ..forward(from: 0);
-  }
-
+class _LcdWithNozzleState extends ConsumerState<_LcdWithNozzle> {
   @override
   Widget build(BuildContext context) {
     final LiveUnitLcd live = ref.watch(liveUnitLcdProvider(widget.unitId));
-    ref.listen<LiveUnitLcd>(liveUnitLcdProvider(widget.unitId), (
-      LiveUnitLcd? previous,
-      LiveUnitLcd next,
-    ) {
-      if (previous == null ||
-          previous.amountPkr != next.amountPkr ||
-          previous.volumeLiters != next.volumeLiters) {
-        _retarget(next);
-      }
-    });
     final String rateText = FuelFormatter.lcdAverageRate(live.rate);
     final String meterText = FuelFormatter.lcdVolume(live.meterCount);
     final bool lcdOffline = live.offline;
     final bool dispensing = live.status == DispenserRunState.dispensing;
-
-    return AnimatedBuilder(
-      animation: _roll,
-      builder: (BuildContext context, Widget? child) {
-        final double amountNow = _shown(_fromAmount, _toAmount);
-        final double litersNow = _shown(_fromLiters, _toLiters);
-        final String rupeesNow = live.status == DispenserRunState.litersPreset
-            ? ''
-            : live.status == DispenserRunState.rupeesPreset
-            ? '${live.amountPkr.truncate()}'
-            : FuelFormatter.lcdDispenserAmount(amountNow);
-        final String litersNowText =
-            live.status == DispenserRunState.rupeesPreset
-            ? ''
-            : live.status == DispenserRunState.litersPreset
-            ? '${live.volumeLiters.truncate()}'
-            : FuelFormatter.lcdVolume(litersNow);
-        return _lcdBody(
-          rupees: rupeesNow,
-          liters: litersNowText,
-          rate: rateText,
-          meter: meterText,
-          lcdOffline: lcdOffline,
-          dispensing: dispensing,
-        );
-      },
+    final bool presetRupees = live.status == DispenserRunState.rupeesPreset;
+    final bool presetLiters = live.status == DispenserRunState.litersPreset;
+    final String rupeesNow = presetLiters
+        ? ''
+        : presetRupees
+        ? '${live.amountPkr.truncate()}'
+        : FuelFormatter.lcdDispenserAmount(live.amountPkr);
+    final String litersNowText = presetRupees
+        ? ''
+        : presetLiters
+        ? '${live.volumeLiters.truncate()}'
+        : FuelFormatter.lcdVolume(live.volumeLiters);
+    return _lcdBody(
+      rupees: rupeesNow,
+      liters: litersNowText,
+      rate: rateText,
+      meter: meterText,
+      lcdOffline: lcdOffline,
+      dispensing: dispensing,
     );
   }
 
